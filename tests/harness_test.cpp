@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <loom_ai/material_source.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -60,6 +61,32 @@ public:
     QTimer timer;
 };
 
+class TestSource final : public MaterialSourcePort {
+public:
+    Material original{"m1", "sample.md", "secret bytes", QCryptographicHash::hash("secret bytes", QCryptographicHash::Sha256).toHex()};
+    QStringList granted, pending;
+    bool corrupt = false;
+    int checkouts = 0;
+    Result<QString> prepare(const QString& run, const QString& id, const Material& metadata) override
+    {
+        if (run != "r" || metadata.id != original.id || !metadata.bytes.isEmpty() ||
+            metadata.name != original.name || metadata.sha256 != original.sha256)
+            return Result<QString>::failure(makeError(ErrorCode::InvalidArgument, "Invalid snapshot scope"));
+        pending.append(id);
+        return Result<QString>::success(id + "-opaque");
+    }
+    Result<Material> checkout(const QString& run, const QString& id, const QString& ticket) override
+    {
+        ++checkouts;
+        if (run != "r" || ticket != id + "-opaque" || !granted.removeOne(id) || !pending.removeOne(id))
+            return Result<Material>::failure(makeError(ErrorCode::InvalidArgument, "Owner did not approve this read"));
+        auto material = original;
+        if (corrupt) material.bytes = "replaced";
+        return Result<Material>::success(material);
+    }
+    void discard(const QString&, const QString& id, const QString&) override { pending.removeAll(id); }
+};
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -87,8 +114,17 @@ int main(int argc, char** argv)
         }, {}, {ServiceOutput::of<MaterialToolPort>({materialsKey})});
         checked(kernel.registerRuntime("fixture.reader", provider));
         auto materialProvider = checked(kernel.mount(provider));
+        check(tools().isEmpty(), "Reader alone exposed a tool without a material owner");
+        auto source = std::make_shared<TestSource>();
+        Runtime owner([&](Context ctx) {
+            auto published = ctx.provide<MaterialSourcePort>({materialSourceKey}, source);
+            return published.hasValue() ? completedTask() : failedTask(published.error());
+        }, {}, {ServiceOutput::of<MaterialSourcePort>({materialSourceKey})});
+        checked(kernel.registerRuntime("fixture.owner", owner));
+        auto sourceProvider = checked(kernel.mount(owner));
         waitFor([&] { return !tools().isEmpty(); });
-        Material snap{"m1", "sample.md", "secret bytes", QCryptographicHash::hash("secret bytes", QCryptographicHash::Sha256).toHex()};
+        auto snap = source->original;
+        snap.bytes.clear();
         CancellationSource caller;
         RunInput input{"r", "read", {"m1"}, {snap}, caller.token()};
         ToolAction action{"r", "a", "read_material", tools().front().generation, {{"materialId", "m1"}}};
@@ -115,6 +151,7 @@ int main(int argc, char** argv)
         check(!approved.isReady() && events.back().kind == "approval_requested" && events.back().id == "a",
               "Missing approval binding");
         check(!answer("wrong-run", true) && reply->text.isEmpty() && reader->reads == 0, "Wrong run dispatched");
+        source->granted.append(action.actionId);
         check(answer("r", true) && result(approved)->hasValue() && reply->text == "secret bytes", "Authorized read failed");
         check(!answer("r", true) && !result(submit())->hasValue() && reader->reads == 1, "Completed action replayed");
         const auto files = QDir(journal.path()).entryList({"*.json"});
@@ -125,6 +162,39 @@ int main(int argc, char** argv)
         record.close();
         check(!bytes.contains("secret bytes") && bytes.contains("completed") && bytes.contains("resultSha256"),
               "Invalid journal payload");
+        action.actionId = "journal-failure";
+        auto unwritable = submit();
+        const auto filename = QCryptographicHash::hash(QJsonDocument(QJsonArray{"r",action.actionId})
+            .toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex() + ".json";
+        const auto recordPath = QDir(journal.path()).filePath(QString::fromLatin1(filename));
+        check(QFile::remove(recordPath) && QDir().mkdir(recordPath), "Cannot simulate journal commit failure");
+        const int previousCheckouts = source->checkouts;
+        source->granted.append(action.actionId);
+        answer("r", true);
+        check(!result(unwritable)->hasValue() && source->checkouts == previousCheckouts && reader->reads == 1 &&
+              !source->pending.contains(action.actionId), "Failed journal checkpoint exposed a snapshot");
+        check(QDir().rmdir(recordPath), "Cannot remove fixture directory");
+        action.actionId = "bypass";
+        auto bypass = submit();
+        check(!answer("r", true) && !result(bypass)->hasValue() && reader->reads == 1, "Bare Harness answer bypassed owner");
+        action.actionId = "damaged-at-checkout";
+        auto altered = submit();
+        source->corrupt = true;
+        source->granted.append(action.actionId);
+        check(!answer("r", true) && !result(altered)->hasValue() && reader->reads == 1, "Replacement reached reader");
+        source->corrupt = false;
+        action.actionId = "source-loss";
+        auto interrupted = submit();
+        auto sourceStop = sourceProvider.stop();
+        check(!result(interrupted)->hasValue() && checked(*result(sourceStop)).quiescent && tools().isEmpty(),
+              "Source retirement left a pending action live");
+        source = std::make_shared<TestSource>();
+        sourceProvider = checked(kernel.mount(owner));
+        waitFor([&] { return !tools().isEmpty(); });
+        check(!answer("r", true), "Replacement inherited previous approval");
+        action.actionId = "old-source-generation";
+        check(!result(submit())->hasValue(), "Stale tool generation survived source replacement");
+        action.generation = tools().front().generation;
         action.actionId = "deny";
         auto denied = submit();
         check(answer("r", false) && !result(denied)->hasValue() && reader->reads == 1, "Denied read dispatched");
@@ -136,6 +206,7 @@ int main(int argc, char** argv)
         action.actionId = "retire-read";
         reader->hold = true;
         auto inFlight = submit();
+        source->granted.append(action.actionId);
         check(answer("r", true) && !inFlight.isReady(), "Fixture must hold tool invocation");
         auto removed = materialProvider.stop();
         check(!result(inFlight)->hasValue() && checked(*result(removed)).quiescent && tools().isEmpty(),

@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <loom_ai/material_source.hpp>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QHash>
@@ -51,6 +52,8 @@ QString actionKey(const QString& run, const QString& action)
 struct Pending {
     ToolAction action;
     Material material;
+    QString ticket;
+    std::optional<ServiceRef<MaterialSourcePort>> source;
     CancellationToken caller;
     CancellationToken binding;
     CancellationSource stop;
@@ -60,6 +63,8 @@ struct Pending {
     Promise<void> done;
     std::optional<Operation> invocation;
     bool decided = false;
+    bool approved = false;
+    bool checkedOut = false;
     bool enteringTool = false;
 };
 
@@ -77,22 +82,24 @@ public:
     }
 
     void publish(CancellationToken lifetime) { lifetime_ = std::move(lifetime); }
-    void attach(ServiceRef<MaterialToolPort> tool, CancellationToken binding)
+    void attach(ServiceRef<MaterialToolPort> tool, ServiceRef<MaterialSourcePort> source, CancellationToken binding)
     {
         tool_ = std::move(tool);
+        source_ = std::move(source);
         binding_ = std::move(binding);
         bindingId_ = QUuid::createUuid().toString(QUuid::WithoutBraces) + '/';
     }
     void detach()
     {
         tool_.reset();
+        source_.reset();
         for (const auto& p : active_.values()) p->stop.requestCancel();
         poll();
     }
 
     QVector<ToolDescription> tools() const override
     {
-        if (!tool_ || lifetime_.isCancellationRequested() || binding_.isCancellationRequested()) return {};
+        if (!tool_ || !source_ || lifetime_.isCancellationRequested() || binding_.isCancellationRequested()) return {};
         ToolDescription description;
         const auto available = tool_->withService([&](MaterialToolPort& reader) { description = reader.describe(); });
         if (!available.hasValue() || description.generation.isEmpty() || description.name != "read_material") return {};
@@ -111,9 +118,9 @@ public:
             return fail(ErrorCode::InvalidArgument, "Material is outside the approved inputs");
         const Material* found = nullptr;
         for (const auto& snapshot : input.snapshots) {
+            if (!snapshot.bytes.isEmpty()) return fail(ErrorCode::InvalidArgument, "Run must carry metadata only");
             if (snapshot.id != id) continue;
-            if (found || hash(snapshot.bytes) != snapshot.sha256)
-                return fail(ErrorCode::InvalidArgument, "Conflicting or damaged material snapshot");
+            if (found) return fail(ErrorCode::InvalidArgument, "Conflicting material metadata");
             found = &snapshot;
         }
         if (!found) return fail(ErrorCode::InvalidArgument, "Material snapshot unavailable");
@@ -124,10 +131,22 @@ public:
         auto p = std::make_shared<Pending>();
         p->action = std::move(action);
         p->material = *found;
+        p->source = source_;
         p->caller = input.cancel;
         p->binding = binding_;
         p->notify = std::move(update);
         p->output = std::move(output);
+        std::optional<Result<QString>> prepared;
+        const auto access = p->source->withService([&](MaterialSourcePort& source) {
+            prepared.emplace(source.prepare(p->action.runId, p->action.actionId, p->material));
+        });
+        if (!access.hasValue()) return failedTask(access.error());
+        if (!prepared->hasValue()) return failedTask(prepared->error());
+        p->ticket = prepared->value();
+        if (p->ticket.isEmpty() || p->binding.isCancellationRequested() || p->caller.isCancellationRequested()) {
+            discard(*p);
+            return fail(ErrorCode::OperationCancelled, "Prepared material scope expired");
+        }
         try {
             save(key, *p, "awaiting");
             active_.insert(key, p);
@@ -140,6 +159,7 @@ public:
             p->stop.requestCancel();
             if (!p->invocation) {
                 active_.remove(key);
+                discard(*p);
                 p->done.reject(makeError(ErrorCode::CallbackFailed, error.what()));
             }
         }
@@ -159,16 +179,35 @@ public:
             return !allow;
         }
         try {
-            save(key, *p, "dispatching");
             const auto ref = *tool_;
             p->enteringTool = true;
-            p->invocation.emplace(ref.invoke([p, bindingId = bindingId_](MaterialToolPort& reader) {
+            // If this checkpoint cannot be committed, no snapshot is retrieved.
+            p->approved = true;
+            save(key, *p, "dispatching");
+            std::optional<Result<Material>> checked;
+            const auto access = p->source->withService([&](MaterialSourcePort& source) {
+                checked.emplace(source.checkout(run, id, p->ticket));
+            });
+            if (!access.hasValue() || !checked->hasValue()) {
+                p->enteringTool = false;
+                finish(key, p, "unavailable", access.hasValue() ? checked->error() : access.error());
+                return false;
+            }
+            const auto material = checked->value();
+            p->checkedOut = true;
+            if (material.id != p->material.id || material.name != p->material.name ||
+                material.sha256 != p->material.sha256 || hash(material.bytes) != p->material.sha256) {
+                p->enteringTool = false;
+                finish(key, p, "failed", makeError(ErrorCode::InvalidArgument, "Material source returned another snapshot"));
+                return false;
+            }
+            p->invocation.emplace(ref.invoke([p, material, bindingId = bindingId_](MaterialToolPort& reader) {
                 if (p->caller.isCancellationRequested() || p->stop.token().isCancellationRequested())
                     return fail(ErrorCode::OperationCancelled, "Run cancelled");
                 const auto description = reader.describe();
                 if (description.name != p->action.name || bindingId + description.generation != p->action.generation)
                     return fail(ErrorCode::ServiceRetiring, "Tool generation changed");
-                return reader.read(p->material, p->stop.token(), p->toolOutput);
+                return reader.read(material, p->stop.token(), p->toolOutput);
             }));
             p->enteringTool = false;
         } catch (const std::exception& error) {
@@ -181,6 +220,15 @@ public:
     }
 
 private:
+    static void discard(Pending& p)
+    {
+        if (!p.source || p.ticket.isEmpty()) return;
+        p.source->withService([&](MaterialSourcePort& source) {
+            source.discard(p.action.runId, p.action.actionId, p.ticket);
+        });
+        p.ticket.clear();
+    }
+
     bool available(const ToolAction& action) const
     {
         const auto catalog = tools();
@@ -193,7 +241,8 @@ private:
     {
         QJsonObject document{{"run", p.action.runId}, {"action", p.action.actionId}, {"name", p.action.name},
                              {"generation", p.action.generation}, {"materialId", p.material.id},
-                             {"snapshotSha256", QString::fromLatin1(p.material.sha256)}, {"status", status}};
+                             {"snapshotSha256", QString::fromLatin1(p.material.sha256)}, {"status", status},
+                             {"harnessApproved", p.approved}, {"ownerCheckout", p.checkedOut}};
         if (status == "completed") {
             document.insert("resultSha256", QString::fromLatin1(hash(p.toolOutput->text.toUtf8())));
             document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
@@ -209,6 +258,7 @@ private:
                 std::optional<ErrorInfo> error = {})
     {
         active_.remove(key);
+        discard(*p);
         try {
             save(key, *p, status);
             p->notify({p->action.actionId + '/' + status, "tool_" + status, p->action.name + " · " + status});
@@ -252,6 +302,7 @@ private:
     CancellationToken lifetime_, binding_;
     QString bindingId_;
     std::optional<ServiceRef<MaterialToolPort>> tool_;
+    std::optional<ServiceRef<MaterialSourcePort>> source_;
     QHash<QString, std::shared_ptr<Pending>> active_;
 };
 } // namespace
@@ -278,13 +329,15 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     Runtime connection([service](Context ctx) {
         auto tool = ctx.consume<MaterialToolPort>({materialsKey});
         if (!tool.hasValue()) return failedTask(tool.error());
-        auto attached = ctx.effect([service, ref = tool.value()](EffectSetupContext setup) {
-            service->attach(ref, setup.cancellation());
+        auto source = ctx.consume<MaterialSourcePort>({materialSourceKey});
+        if (!source.hasValue()) return failedTask(source.error());
+        auto attached = ctx.effect([service, ref = tool.value(), sourceRef = source.value()](EffectSetupContext setup) {
+            service->attach(ref, sourceRef, setup.cancellation());
             auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
             return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
         }, "material binding");
         return attached.hasValue() ? attached.value().ready() : failedTask(attached.error());
-    }, {ServiceRequirement::of<MaterialToolPort>({materialsKey})});
+    }, {ServiceRequirement::of<MaterialToolPort>({materialsKey}), ServiceRequirement::of<MaterialSourcePort>({materialSourceKey})});
     auto attached = root.inject(connection);
     return attached.hasValue() ? completedTask() : failedTask(attached.error());
 }
