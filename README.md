@@ -28,9 +28,13 @@ The default store is `journalDir/reminders`. Set an absolute `reminderDir` in th
 
 Each history scope supports 128 active reminders and the store supports 1024 active reminders in total. Terminal records occupy a separate retention pool for replay. The store retains them for up to 30 days, the latest 128 per scope and the latest 1024 overall. Expiration and trimming run on the next operation or scheduling tick. Cancelled reminders keep any notifications already recorded in the client's history.
 
+### Calendar schedules
+
+Version 0.4.0 adds `loom.ai.harness.reminder-calendar`. Create daily reminders with a local hour and minute, weekly reminders with selected ISO weekdays, or Cron reminders with five numeric fields. Each uses an explicit IANA zone available to the installed Qt time-zone backend. The UI lists that backend's identifiers. For example, `0 9 1 * *` fires at 09:00 on the first day of each month. A skipped local time has no occurrence and an ambiguous local time fires once at the earlier UTC instant. The existing reminder port shares the same store, occurrences, acknowledgement and cancellation. A snapshot with calendar entries uses format 2. To downgrade the Harness itself to 0.3.0, restore a format 1 backup in a separate directory.
+
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.9 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.10 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

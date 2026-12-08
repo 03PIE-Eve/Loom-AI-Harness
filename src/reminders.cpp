@@ -1,4 +1,5 @@
 #include "reminders.hpp"
+#include "reminder_calendar.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -25,6 +26,7 @@ constexpr int checkClockMs = 30 * 1000;
 struct Record {
     ReminderEntry entry;
     qint64 finished = 0;
+    std::shared_ptr<const ReminderCalendar> calendar;
 };
 using Records = QVector<Record>;
 
@@ -48,16 +50,25 @@ bool textOk(const QString& s, int limit)
     return s.size() <= limit && !s.trimmed().isEmpty() && QString::fromUtf8(s.toUtf8()) == s &&
         std::none_of(s.begin(), s.end(), [](QChar c) { return c.unicode() < 32 && c != '\t' && c != '\n' && c != '\r'; });
 }
-bool valid(const ReminderDefinition& d)
+bool validMetadata(const ReminderDefinition& d)
 {
     return scopeOk(d.scope) && idOk(d.id) && textOk(d.conversationId, 256) && textOk(d.title, 160) &&
-        textOk(d.prompt, 4096) && d.firstAtUtcMs > 0 && d.firstAtUtcMs <= maxTime && d.intervalMs <= maxTime &&
+        textOk(d.prompt, 4096);
+}
+bool valid(const ReminderDefinition& d)
+{
+    return validMetadata(d) && d.firstAtUtcMs > 0 && d.firstAtUtcMs <= maxTime && d.intervalMs <= maxTime &&
         (d.intervalMs == 0 || d.intervalMs >= minimumReminderIntervalMs);
 }
 bool same(const ReminderDefinition& a, const ReminderDefinition& b)
 {
     return a.scope == b.scope && a.id == b.id && a.conversationId == b.conversationId && a.title == b.title &&
         a.prompt == b.prompt && a.firstAtUtcMs == b.firstAtUtcMs && a.intervalMs == b.intervalMs;
+}
+bool same(const ReminderCalendarRule& a, const ReminderCalendarRule& b)
+{
+    return a.kind == b.kind && a.timeZone == b.timeZone && a.hour == b.hour && a.minute == b.minute &&
+        a.weekdays == b.weekdays && a.expression == b.expression;
 }
 
 qint64 after(qint64 time, qint64 interval)
@@ -68,28 +79,40 @@ bool valid(const Record& row)
 {
     const auto& e = row.entry;
     const auto& d = e.definition;
-    if (!valid(d)) return false;
+    if (!valid(d) || (row.calendar && d.intervalMs)) return false;
     const auto aligned = [&](qint64 t) {
         return !t || (t >= d.firstAtUtcMs && t <= maxTime &&
-                      (d.intervalMs ? (t - d.firstAtUtcMs) % d.intervalMs == 0 : t == d.firstAtUtcMs));
+                      (row.calendar || (d.intervalMs ? (t - d.firstAtUtcMs) % d.intervalMs == 0 : t == d.firstAtUtcMs)));
     };
     if (!aligned(e.nextAtUtcMs) || !aligned(e.pendingAtUtcMs) || !aligned(e.lastAcknowledgedAtUtcMs)) return false;
     if (e.pendingAtUtcMs && e.lastAcknowledgedAtUtcMs >= e.pendingAtUtcMs) return false;
     if (row.finished < 0 || row.finished > maxTime) return false;
     if (e.cancelled) return row.finished && !e.pendingAtUtcMs && !e.nextAtUtcMs;
     const auto latest = e.pendingAtUtcMs ? e.pendingAtUtcMs : e.lastAcknowledgedAtUtcMs;
+    // Recorded UTC instants survive a tzdata update. Re-evaluating historical
+    // local fields here would invalidate otherwise deliverable occurrences.
+    if (row.calendar && latest)
+        return (!e.nextAtUtcMs || e.nextAtUtcMs > latest) && (row.finished != 0) == (!e.nextAtUtcMs && !e.pendingAtUtcMs);
     const auto expected = latest ? after(latest, d.intervalMs) : d.firstAtUtcMs;
     return expected == e.nextAtUtcMs && (row.finished != 0) == (!expected && !e.pendingAtUtcMs);
 }
 
+QJsonObject encodeRule(const ReminderCalendarRule& r)
+{
+    const auto kind = r.kind == ReminderCalendarKind::Cron ? "cron" : r.kind == ReminderCalendarKind::Weekly ? "weekly" : "daily";
+    return {{"kind", kind}, {"zone", r.timeZone}, {"hour", r.hour}, {"minute", r.minute},
+        {"weekdays", static_cast<int>(r.weekdays)}, {"expression", r.expression}};
+}
 QJsonObject encode(const Record& row)
 {
     const auto& e = row.entry;
     const auto& d = e.definition;
-    return {{"scope", d.scope}, {"id", d.id}, {"conversation", d.conversationId}, {"title", d.title},
+    QJsonObject obj{{"scope", d.scope}, {"id", d.id}, {"conversation", d.conversationId}, {"title", d.title},
         {"prompt", d.prompt}, {"first", QString::number(d.firstAtUtcMs)}, {"interval", QString::number(d.intervalMs)},
         {"next", QString::number(e.nextAtUtcMs)}, {"pending", QString::number(e.pendingAtUtcMs)},
         {"ack", QString::number(e.lastAcknowledgedAtUtcMs)}, {"cancelled", e.cancelled}, {"finished", QString::number(row.finished)}};
+    if (row.calendar) obj.insert("calendar", encodeRule(row.calendar->rule()));
+    return obj;
 }
 qint64 number(const QJsonValue& value)
 {
@@ -99,13 +122,28 @@ qint64 number(const QJsonValue& value)
     if (!validNumber || n < 0 || n > maxTime || QString::number(n) != text) corrupt();
     return n;
 }
-Record decode(const QJsonObject& obj)
+Record decode(const QJsonObject& obj, int format)
 {
     ReminderDefinition d{obj["scope"].toString(), obj["id"].toString(), obj["conversation"].toString(),
         obj["title"].toString(), obj["prompt"].toString(), number(obj["first"]), number(obj["interval"])};
-    if (!obj["cancelled"].isBool() || obj.size() != 12) corrupt();
+    const bool calendar = obj.contains("calendar");
+    if (!obj["cancelled"].isBool() || obj.size() != (calendar ? 13 : 12) || (calendar && format != 2)) corrupt();
     Record row{{std::move(d), number(obj["next"]), number(obj["pending"]), number(obj["ack"]), obj["cancelled"].toBool()},
         number(obj["finished"])};
+    if (calendar) {
+        const auto value = obj["calendar"].toObject();
+        ReminderCalendarRule r;
+        const auto kind = value["kind"].toString();
+        r.kind = kind == "cron" ? ReminderCalendarKind::Cron : kind == "weekly" ? ReminderCalendarKind::Weekly : ReminderCalendarKind::Daily;
+        r.timeZone = value["zone"].toString();
+        r.hour = value["hour"].toInt(-1);
+        r.minute = value["minute"].toInt(-1);
+        r.weekdays = static_cast<unsigned>(value["weekdays"].toInt(-1));
+        r.expression = value["expression"].toString();
+        if (encodeRule(r) != value) corrupt();
+        try { row.calendar = std::make_shared<ReminderCalendar>(std::move(r)); }
+        catch (const pr::ErrorInfo&) { corrupt(); }
+    }
     if (!valid(row)) corrupt();
     return row;
 }
@@ -122,7 +160,8 @@ QByteArray read(const QString& path)
 Records restore(const QByteArray& bytes)
 {
     const auto document = QJsonDocument::fromJson(bytes).object();
-    if (document.size() != 3 || document["format"] != QJsonValue(1) || !document["entries"].isArray()) corrupt();
+    const int format = document["format"].toInt();
+    if (document.size() != 3 || (format != 1 && format != 2) || !document["entries"].isArray()) corrupt();
     const auto entries = document["entries"].toArray();
     if (entries.size() > 2 * globalLimit || document["sha256"].toString().toLatin1() !=
         digest(QJsonDocument(entries).toJson(QJsonDocument::Compact))) corrupt();
@@ -131,7 +170,7 @@ Records restore(const QByteArray& bytes)
     QHash<QString, int> scopeLive, scopeDone;
     int live = 0, done = 0;
     for (const auto& item : entries) {
-        auto row = decode(item.toObject());
+        auto row = decode(item.toObject(), format);
         const auto& d = row.entry.definition;
         const auto key = d.scope + '/' + d.id;
         if (keys.contains(key) || ++(row.finished ? scopeDone : scopeLive)[d.scope] > scopeLimit ||
@@ -156,10 +195,15 @@ bool advance(Records& rows, qint64 now)
     for (auto& row : rows) {
         auto& e = row.entry;
         if (e.pendingAtUtcMs || !e.nextAtUtcMs || e.nextAtUtcMs > now) continue;
-        const auto interval = e.definition.intervalMs;
-        const auto latest = interval ? now - (now - e.nextAtUtcMs) % interval : e.nextAtUtcMs;
-        e.pendingAtUtcMs = latest;
-        e.nextAtUtcMs = after(latest, interval);
+        if (row.calendar) {
+            e.pendingAtUtcMs = std::max(e.nextAtUtcMs, row.calendar->latest(now));
+            e.nextAtUtcMs = row.calendar->next(now);
+        } else {
+            const auto interval = e.definition.intervalMs;
+            const auto latest = interval ? now - (now - e.nextAtUtcMs) % interval : e.nextAtUtcMs;
+            e.pendingAtUtcMs = latest;
+            e.nextAtUtcMs = after(latest, interval);
+        }
         changed = true;
     }
     return changed;
@@ -250,7 +294,8 @@ struct Reminders::State {
         QJsonArray entries;
         for (const auto& row : candidate) entries.append(encode(row));
         const auto checksum = digest(QJsonDocument(entries).toJson(QJsonDocument::Compact));
-        const auto bytes = QJsonDocument(QJsonObject{{"format", 1}, {"entries", entries},
+        const bool hasCalendar = std::any_of(candidate.begin(), candidate.end(), [](const Record& r) { return bool(r.calendar); });
+        const auto bytes = QJsonDocument(QJsonObject{{"format", hasCalendar ? 2 : 1}, {"entries", entries},
             {"sha256", QString::fromLatin1(checksum)}}).toJson(QJsonDocument::Compact);
         if (bytes.size() > maxFile) fail(pr::ErrorCode::StepLimitExceeded, "Reminder snapshot size limit reached");
         QSaveFile file(path);
@@ -318,12 +363,30 @@ void Reminders::retire()
 
 pr::Result<void> Reminders::create(ReminderDefinition d)
 {
+    return add(std::move(d), {});
+}
+pr::Result<void> Reminders::createCalendar(ReminderDefinition d, ReminderCalendarRule r)
+{
+    return add(std::move(d), std::move(r));
+}
+pr::Result<void> Reminders::add(ReminderDefinition d, std::optional<ReminderCalendarRule> rule)
+{
     return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
-        if (!valid(d)) fail(pr::ErrorCode::InvalidArgument, "Invalid reminder definition");
+        if (rule ? (!validMetadata(d) || d.firstAtUtcMs || d.intervalMs) : !valid(d))
+            fail(pr::ErrorCode::InvalidArgument, "Invalid reminder definition");
         const auto index = position(rows, d.scope, d.id);
         if (index >= 0) {
-            if (!same(rows.at(index).entry.definition, d)) fail(pr::ErrorCode::ConfigConflict, "Reminder ID already has a different definition");
+            const auto& existing = rows.at(index);
+            if (rule) d.firstAtUtcMs = existing.entry.definition.firstAtUtcMs;
+            if (!same(existing.entry.definition, d) || bool(existing.calendar) != rule.has_value() ||
+                (rule && !same(existing.calendar->rule(), *rule)))
+                fail(pr::ErrorCode::ConfigConflict, "Reminder ID already has a different definition");
             return pr::Result<void>::success();
+        }
+        std::shared_ptr<const ReminderCalendar> calendar;
+        if (rule) {
+            calendar = std::make_shared<ReminderCalendar>(std::move(*rule));
+            d.firstAtUtcMs = calendar->next(now);
         }
         if (d.firstAtUtcMs <= now) fail(pr::ErrorCode::InvalidArgument, "Reminder must start in the future");
         int live = 0, local = 0;
@@ -334,9 +397,22 @@ pr::Result<void> Reminders::create(ReminderDefinition d)
         if (live >= globalLimit || local >= scopeLimit)
             fail(pr::ErrorCode::StepLimitExceeded, "Too many active reminders; cancel an existing reminder");
         const auto first = d.firstAtUtcMs;
-        rows.append(Record{{std::move(d), first}, 0});
+        rows.append(Record{{std::move(d), first}, 0, std::move(calendar)});
         changed = true;
         return pr::Result<void>::success();
+    });
+}
+pr::Result<QVector<ReminderCalendarEntry>> Reminders::listCalendar(const QString& scope)
+{
+    return state_->transaction<QVector<ReminderCalendarEntry>>([&](Records& rows, qint64, bool&) {
+        if (!scopeOk(scope)) fail(pr::ErrorCode::InvalidArgument, "Invalid reminder history scope");
+        QVector<ReminderCalendarEntry> output;
+        for (const auto& row : rows) if (row.entry.definition.scope == scope) {
+            ReminderCalendarEntry view{row.entry, {}};
+            if (row.calendar) view.calendar = row.calendar->rule();
+            output.append(std::move(view));
+        }
+        return pr::Result<QVector<ReminderCalendarEntry>>::success(std::move(output));
     });
 }
 pr::Result<QVector<ReminderEntry>> Reminders::list(const QString& scope)
