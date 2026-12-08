@@ -1,0 +1,10 @@
+{
+  "formatVersion": 1,
+  "kind": "service",
+  "name": "Loom AI Harness",
+  "publisher": "Loom AI",
+  "categories": [
+    "Workspace"
+  ],
+  "description": "Authorize and dispatch per-run tools and track the outcome of each action."
+}

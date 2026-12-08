@@ -1,0 +1,290 @@
+#include "service.hpp"
+#include <QCryptographicHash>
+#include <QDir>
+#include <QHash>
+#include <QJsonDocument>
+#include <QLockFile>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QUuid>
+#include <optional>
+#include <stdexcept>
+
+namespace {
+using namespace plugin_runtime;
+using namespace loom_ai::ports;
+using Operation = plugin_runtime::Task<void>;
+
+QByteArray hash(const QByteArray& bytes)
+{
+    return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+}
+
+Operation fail(ErrorCode code, const char* message)
+{
+    return failedTask(makeError(code, message));
+}
+
+QString journalDirectory(const std::string& config)
+{
+    const auto raw = QByteArray::fromStdString(config).trimmed();
+    if (!raw.isEmpty()) {
+        const auto doc = QJsonDocument::fromJson(raw);
+        if (!doc.isObject()) throw std::runtime_error("Harness configuration must be a JSON object");
+        if (doc.object().contains("journalDir")) {
+            const auto path = doc.object().value("journalDir").toString();
+            if (!QDir::isAbsolutePath(path)) throw std::runtime_error("journalDir must be absolute");
+            return path;
+        }
+    }
+    const auto local = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (local.isEmpty()) throw std::runtime_error("Application data location is unavailable");
+    return QDir(local).filePath(QStringLiteral("loom-ai-harness"));
+}
+
+QString actionKey(const QString& run, const QString& action)
+{
+    return QString::fromLatin1(hash(QJsonDocument(QJsonArray{run, action}).toJson(QJsonDocument::Compact)));
+}
+
+struct Pending {
+    ToolAction action;
+    Material material;
+    CancellationToken caller;
+    CancellationToken binding;
+    CancellationSource stop;
+    Update notify;
+    std::shared_ptr<ToolReply> output;
+    std::shared_ptr<ToolReply> toolOutput = std::make_shared<ToolReply>();
+    Promise<void> done;
+    std::optional<Operation> invocation;
+    bool decided = false;
+    bool enteringTool = false;
+};
+
+class Harness final : public HarnessPort {
+public:
+    explicit Harness(const QString& directory) : dir_(directory), writer_(dir_.filePath("writer.lock"))
+    {
+        if (!dir_.mkpath(".")) throw std::runtime_error("Cannot create Harness journal directory");
+        writer_.setStaleLockTime(0);
+        if (!writer_.tryLock(0)) throw std::runtime_error("Cannot acquire Harness journal lock");
+        // Runtime cancellation tokens can be queried from any thread. A local
+        // timer only runs while calls exist and settles them on the owner.
+        timer_.setInterval(20);
+        QObject::connect(&timer_, &QTimer::timeout, &timer_, [this] { poll(); });
+    }
+
+    void publish(CancellationToken lifetime) { lifetime_ = std::move(lifetime); }
+    void attach(ServiceRef<MaterialToolPort> tool, CancellationToken binding)
+    {
+        tool_ = std::move(tool);
+        binding_ = std::move(binding);
+        bindingId_ = QUuid::createUuid().toString(QUuid::WithoutBraces) + '/';
+    }
+    void detach()
+    {
+        tool_.reset();
+        for (const auto& p : active_.values()) p->stop.requestCancel();
+        poll();
+    }
+
+    QVector<ToolDescription> tools() const override
+    {
+        if (!tool_ || lifetime_.isCancellationRequested() || binding_.isCancellationRequested()) return {};
+        ToolDescription description;
+        const auto available = tool_->withService([&](MaterialToolPort& reader) { description = reader.describe(); });
+        if (!available.hasValue() || description.generation.isEmpty() || description.name != "read_material") return {};
+        description.generation.prepend(bindingId_);
+        return {description};
+    }
+
+    Operation execute(const RunInput& input, ToolAction action, Update update, std::shared_ptr<ToolReply> output) override
+    {
+        if (!output || !update || input.runId.isEmpty() || input.runId != action.runId || action.actionId.isEmpty())
+            return fail(ErrorCode::InvalidArgument, "Invalid run, action or callback");
+        if (input.cancel.isCancellationRequested()) return fail(ErrorCode::OperationCancelled, "Run cancelled");
+        if (!available(action)) return fail(ErrorCode::ServiceRetiring, "Tool generation unavailable");
+        const auto id = action.arguments.value("materialId").toString();
+        if (action.arguments.size() != 1 || id.isEmpty() || input.materialIds.count(id) != 1)
+            return fail(ErrorCode::InvalidArgument, "Material is outside the approved inputs");
+        const Material* found = nullptr;
+        for (const auto& snapshot : input.snapshots) {
+            if (snapshot.id != id) continue;
+            if (found || hash(snapshot.bytes) != snapshot.sha256)
+                return fail(ErrorCode::InvalidArgument, "Conflicting or damaged material snapshot");
+            found = &snapshot;
+        }
+        if (!found) return fail(ErrorCode::InvalidArgument, "Material snapshot unavailable");
+
+        const auto key = actionKey(input.runId, action.actionId);
+        if (active_.contains(key) || QFileInfo::exists(path(key)))
+            return fail(ErrorCode::ConfigConflict, "Action already recorded; inspect its prior outcome");
+        auto p = std::make_shared<Pending>();
+        p->action = std::move(action);
+        p->material = *found;
+        p->caller = input.cancel;
+        p->binding = binding_;
+        p->notify = std::move(update);
+        p->output = std::move(output);
+        try {
+            save(key, *p, "awaiting");
+            active_.insert(key, p);
+            timer_.start();
+            p->notify({p->action.actionId, "approval_requested",
+                       QStringLiteral("允许只读访问 %1（%2）？").arg(p->material.name, p->material.id)});
+        } catch (const std::exception& error) {
+            // An observer may synchronously answer before it throws. An actual
+            // invocation must drain before the public promise can settle.
+            p->stop.requestCancel();
+            if (!p->invocation) {
+                active_.remove(key);
+                p->done.reject(makeError(ErrorCode::CallbackFailed, error.what()));
+            }
+        }
+        return p->done.task();
+    }
+
+    bool answer(const QString& run, const QString& id, bool allow) override
+    {
+        const auto key = actionKey(run, id);
+        const auto p = active_.value(key);
+        if (!p || p->decided || p->stop.token().isCancellationRequested() || p->caller.isCancellationRequested()) return false;
+        p->decided = true;
+        if (!allow || !available(p->action)) {
+            finish(key, p, allow ? "unavailable" : "denied",
+                   makeError(allow ? ErrorCode::ServiceRetiring : ErrorCode::OperationCancelled,
+                             allow ? "Tool generation unavailable" : "Material read denied"));
+            return !allow;
+        }
+        try {
+            save(key, *p, "dispatching");
+            const auto ref = *tool_;
+            p->enteringTool = true;
+            p->invocation.emplace(ref.invoke([p, bindingId = bindingId_](MaterialToolPort& reader) {
+                if (p->caller.isCancellationRequested() || p->stop.token().isCancellationRequested())
+                    return fail(ErrorCode::OperationCancelled, "Run cancelled");
+                const auto description = reader.describe();
+                if (description.name != p->action.name || bindingId + description.generation != p->action.generation)
+                    return fail(ErrorCode::ServiceRetiring, "Tool generation changed");
+                return reader.read(p->material, p->stop.token(), p->toolOutput);
+            }));
+            p->enteringTool = false;
+        } catch (const std::exception& error) {
+            p->enteringTool = false;
+            finish(key, p, "failed", makeError(ErrorCode::ConfigIo, error.what()));
+            return true;
+        }
+        poll();
+        return true;
+    }
+
+private:
+    bool available(const ToolAction& action) const
+    {
+        const auto catalog = tools();
+        return !catalog.isEmpty() && catalog.front().name == action.name && catalog.front().generation == action.generation;
+    }
+
+    QString path(const QString& key) const { return dir_.filePath(key + ".json"); }
+
+    void save(const QString& key, const Pending& p, const QString& status) const
+    {
+        QJsonObject document{{"run", p.action.runId}, {"action", p.action.actionId}, {"name", p.action.name},
+                             {"generation", p.action.generation}, {"materialId", p.material.id},
+                             {"snapshotSha256", QString::fromLatin1(p.material.sha256)}, {"status", status}};
+        if (status == "completed") {
+            document.insert("resultSha256", QString::fromLatin1(hash(p.toolOutput->text.toUtf8())));
+            document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
+        }
+        const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
+        QSaveFile file(path(key));
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            throw std::runtime_error("Cannot commit Harness action journal");
+    }
+
+    void finish(const QString& key, const std::shared_ptr<Pending>& p, const QString& status,
+                std::optional<ErrorInfo> error = {})
+    {
+        active_.remove(key);
+        try {
+            save(key, *p, status);
+            p->notify({p->action.actionId + '/' + status, "tool_" + status, p->action.name + " · " + status});
+            if (!error) *p->output = *p->toolOutput;
+        } catch (const std::exception& e) {
+            error = makeError(ErrorCode::CallbackFailed, e.what());
+        }
+        if (error) p->done.reject(std::move(*error));
+        else p->done.resolve();
+    }
+
+    void poll()
+    {
+        // Snapshot the keys because a synchronous notification may submit or
+        // cancel another action before it returns.
+        for (const auto& key : active_.keys()) {
+            const auto p = active_.value(key);
+            if (!p) continue;
+            if (p->caller.isCancellationRequested() || p->binding.isCancellationRequested()
+                || lifetime_.isCancellationRequested()) p->stop.requestCancel();
+            const bool cancelled = p->stop.token().isCancellationRequested();
+            if (p->enteringTool) continue;
+            if (!p->invocation) {
+                if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, "Read cancelled"));
+                continue;
+            }
+            const auto result = p->invocation->tryResult();
+            if (!result) continue;
+            if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, "Read cancelled"));
+            else if (!result->hasValue()) finish(key, p, "failed", result->error());
+            else if (p->toolOutput->references != QStringList{p->material.id})
+                finish(key, p, "failed", makeError(ErrorCode::InvalidArgument, "Tool returned an unexpected reference"));
+            else finish(key, p, "completed");
+        }
+        if (active_.isEmpty()) timer_.stop();
+    }
+
+    QDir dir_;
+    QLockFile writer_;
+    QTimer timer_;
+    CancellationToken lifetime_, binding_;
+    QString bindingId_;
+    std::optional<ServiceRef<MaterialToolPort>> tool_;
+    QHash<QString, std::shared_ptr<Pending>> active_;
+};
+} // namespace
+
+plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
+{
+    using namespace plugin_runtime;
+    using namespace loom_ai::ports;
+    std::shared_ptr<Harness> service;
+    try { service = std::make_shared<Harness>(journalDirectory(root.config())); }
+    catch (const std::exception& e) { return failedTask(makeError(ErrorCode::ConfigIo, e.what())); }
+    Runtime publisher([service](Context ctx) {
+        auto lifetime = ctx.effect([service](EffectSetupContext setup) {
+            service->publish(setup.cancellation());
+            auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
+            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+        }, "harness lifetime");
+        if (!lifetime.hasValue()) return failedTask(lifetime.error());
+        auto publication = ctx.provide<HarnessPort>({harnessKey}, service);
+        return publication.hasValue() ? lifetime.value().ready() : failedTask(publication.error());
+    }, {}, {ServiceOutput::of<HarnessPort>({harnessKey})});
+    auto published = root.inject(publisher);
+    if (!published.hasValue()) return failedTask(published.error());
+    Runtime connection([service](Context ctx) {
+        auto tool = ctx.consume<MaterialToolPort>({materialsKey});
+        if (!tool.hasValue()) return failedTask(tool.error());
+        auto attached = ctx.effect([service, ref = tool.value()](EffectSetupContext setup) {
+            service->attach(ref, setup.cancellation());
+            auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
+            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+        }, "material binding");
+        return attached.hasValue() ? attached.value().ready() : failedTask(attached.error());
+    }, {ServiceRequirement::of<MaterialToolPort>({materialsKey})});
+    auto attached = root.inject(connection);
+    return attached.hasValue() ? completedTask() : failedTask(attached.error());
+}

@@ -1,0 +1,3 @@
+add_executable(harness_contract_test harness_test.cpp)
+target_link_libraries(harness_contract_test PRIVATE loom_ai_harness_service PluginRuntime::Qt)
+add_test(NAME harness.contract COMMAND harness_contract_test)
