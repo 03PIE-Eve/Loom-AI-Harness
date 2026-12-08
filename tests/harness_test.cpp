@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include <loom_ai/action_receipts.hpp>
 #include <loom_ai/material_source.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
@@ -101,6 +102,16 @@ int main(int argc, char** argv)
         check(result(harness.whenActiveAfter())->hasValue(), "Harness activation failed");
         waitFor([&] { return kernel.services().find<HarnessPort>({harnessKey}).hasValue(); });
         auto port = checked(kernel.services().find<HarnessPort>({harnessKey}));
+        using Status = ActionReceiptStatus;
+        auto receipt = [&](const QString& id) {
+            const auto receipts = checked(kernel.services().find<ActionReceiptPort>({actionReceiptsKey}));
+            ActionReceipt found;
+            check(receipts.withService([&](ActionReceiptPort& service) { found = service.lookup("r", id); }).hasValue(),
+                  "Receipt service unavailable");
+            return found;
+        };
+        check(receipt("a").status == Status::Absent && receipt({}).status == Status::Unknown,
+              "Standalone lookup conflated an absent and an invalid action");
         auto tools = [&] {
             QVector<ToolDescription> entries;
             check(port.withService([&](HarnessPort& h) { entries = h.tools(); }).hasValue(), "Harness disappeared");
@@ -148,6 +159,7 @@ int main(int argc, char** argv)
         check(!result(submit())->hasValue(), "Damaged snapshot accepted");
         input.snapshots[0] = snap;
         auto approved = submit();
+        check(receipt("a").status == Status::Awaiting && !receipt("a").harnessApproved, "Unapproved receipt incorrect");
         check(!approved.isReady() && events.back().kind == "approval_requested" && events.back().id == "a",
               "Missing approval binding");
         check(!answer("wrong-run", true) && reply->text.isEmpty() && reader->reads == 0, "Wrong run dispatched");
@@ -162,12 +174,51 @@ int main(int argc, char** argv)
         record.close();
         check(!bytes.contains("secret bytes") && bytes.contains("completed") && bytes.contains("resultSha256"),
               "Invalid journal payload");
+        const auto completed = receipt("a");
+        check(completed.status == Status::Completed && completed.harnessApproved && completed.ownerCheckout &&
+              completed.runId == "r" && completed.actionId == "a" && completed.toolName == action.name &&
+              completed.generation == action.generation && completed.materialId == snap.id &&
+              completed.references == QStringList{snap.id} && completed.resultSha256 == snap.sha256 &&
+              completed.snapshotSha256 == snap.sha256, "Receipt lost original authorized metadata");
+        auto overwrite = [&](const QByteArray& data) {
+            check(record.open(QIODevice::WriteOnly | QIODevice::Truncate) && record.write(data) == data.size(),
+                  "Cannot create journal fixture");
+            record.close();
+        };
+        const auto originalDoc = QJsonDocument::fromJson(bytes).object();
+        auto malformed = [&](const QString& field, const QJsonValue& value) {
+            auto modified = originalDoc;
+            modified.insert(field, value);
+            overwrite(QJsonDocument(modified).toJson(QJsonDocument::Compact));
+            check(receipt("a").status == Status::Unknown, "Unexpected trusted receipt metadata");
+        };
+        malformed("run", "other");
+        malformed("action", "other");
+        malformed("generation", "other");
+        malformed("ownerCheckout", "true");
+        malformed("harnessApproved", false);
+        malformed("references", QJsonArray{"wrong"});
+        malformed("resultSha256", "bad digest");
+        malformed("snapshotSha256", "bad digest");
+        malformed("status", "future-state");
+        auto legacy = originalDoc;
+        legacy.remove("ownerCheckout");
+        legacy.remove("harnessApproved");
+        overwrite(QJsonDocument(legacy).toJson(QJsonDocument::Compact));
+        check(receipt("a").status == Status::Unknown, "Legacy journal manufactured an owner grant");
+        overwrite("{\"run\":\"other\"," + bytes.mid(1));
+        check(receipt("a").status == Status::Unknown, "Duplicate receipt key was accepted");
+        overwrite(QByteArray(65537, ' '));
+        check(receipt("a").status == Status::Unknown && !result(submit())->hasValue() && reader->reads == 1,
+              "Oversized receipt allowed replay");
+        overwrite(bytes);
         action.actionId = "journal-failure";
         auto unwritable = submit();
         const auto filename = QCryptographicHash::hash(QJsonDocument(QJsonArray{"r",action.actionId})
             .toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex() + ".json";
         const auto recordPath = QDir(journal.path()).filePath(QString::fromLatin1(filename));
         check(QFile::remove(recordPath) && QDir().mkdir(recordPath), "Cannot simulate journal commit failure");
+        check(receipt(action.actionId).status == Status::Unknown, "Non-file receipt reported absent");
         const int previousCheckouts = source->checkouts;
         source->granted.append(action.actionId);
         answer("r", true);
@@ -198,16 +249,20 @@ int main(int argc, char** argv)
         action.actionId = "deny";
         auto denied = submit();
         check(answer("r", false) && !result(denied)->hasValue() && reader->reads == 1, "Denied read dispatched");
+        check(receipt(action.actionId).status == Status::Denied, "Denied receipt missing");
         action.actionId = "cancel";
         auto cancel = submit();
         caller.requestCancel();
         check(!result(cancel)->hasValue() && !answer("r", true) && reader->reads == 1, "Cancelled approval remained usable");
+        check(receipt(action.actionId).status == Status::Cancelled, "Cancelled receipt missing");
         input.cancel = {};
         action.actionId = "retire-read";
         reader->hold = true;
         auto inFlight = submit();
         source->granted.append(action.actionId);
         check(answer("r", true) && !inFlight.isReady(), "Fixture must hold tool invocation");
+        check(receipt(action.actionId).status == Status::Dispatching && receipt(action.actionId).harnessApproved &&
+              !receipt(action.actionId).ownerCheckout, "Dispatch checkpoint overstated checkout");
         auto removed = materialProvider.stop();
         check(!result(inFlight)->hasValue() && checked(*result(removed)).quiescent && tools().isEmpty(),
               "Tool removal did not cancel and drain its in-flight read");
@@ -231,6 +286,26 @@ int main(int argc, char** argv)
         action.actionId = "a";
         action.generation = tools().front().generation;
         check(!result(submit())->hasValue() && reader->reads == 2, "Persisted action replayed after restart");
+        check(receipt("a").status == Status::Completed && receipt("a").generation == completed.generation &&
+              receipt("a").generation != action.generation, "Restart changed the completed receipt generation");
+        auto sourceRemoved = sourceProvider.stop();
+        auto toolRemoved = materialProvider.stop();
+        check(checked(*result(sourceRemoved)).quiescent && checked(*result(toolRemoved)).quiescent &&
+              receipt("a").resultSha256 == completed.resultSha256, "Receipt requires retired tool or source");
+        // Simulate the last durable write of a process that exited before its tool settled.
+        auto interruptedDoc = originalDoc;
+        interruptedDoc.remove("references");
+        interruptedDoc.remove("resultSha256");
+        interruptedDoc["status"] = "dispatching";
+        interruptedDoc["ownerCheckout"] = false;
+        overwrite(QJsonDocument(interruptedDoc).toJson(QJsonDocument::Compact));
+        check(checked(*result(harness.stop())).quiescent, "Harness could not release its journal");
+        harness = checked(kernel.mount(harnessRuntime, config));
+        check(result(harness.whenActiveAfter())->hasValue(), "Standalone Harness did not reopen the journal");
+        waitFor([&] { return kernel.services().find<ActionReceiptPort>({actionReceiptsKey}).hasValue(); });
+        const auto reloaded = receipt("a");
+        check(reloaded.status == Status::Dispatching && reloaded.resultSha256.isEmpty() && reloaded.references.isEmpty(),
+              "Interrupted dispatch was inferred complete");
         check(checked(*result(kernel.close())).quiescent, "Kernel did not close");
         return 0;
     } catch (const std::exception& e) {

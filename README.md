@@ -10,6 +10,12 @@ The owner thread announces each pending approval, accepts one decision and holds
 
 The optional instance configuration field `journalDir` selects an absolute directory. The default is `loom-ai-harness` under the host's application-local data directory. A writer lock protects the journal. Per-action files use hashed names and atomic replacement.
 
+### Read-only action receipts
+
+The workflow runner needs to distinguish a finished read from an interrupted dispatch after restart. Repeating `execute` only reports a duplicate, and reading the private JSON directly would couple the Agent to the journal layout. Contracts 1.4 adds an optional receipt lookup to the existing publisher. The original execution and answer interfaces keep their ABI. Lookup works with the Harness alone, reads one bounded journal record for the requested Run/action, and returns metadata. A completed read requires both persisted approvals, SHA-256 digests of the original snapshot bytes and UTF-8 result text, and exactly the admitted material reference. The consumer verifies its expected action, generation, material and both digests against its own authorized content. UTF-8 decoding may strip a byte order mark.
+
+An existing receipt reserves the action. Awaiting and dispatching describe the last durable checkpoint and do not authorize continuing it. An absent receipt is distinguishable from an unreadable, unrecognized or malformed record. Early records that predate the owner-checkout and approval fields cannot prove a completed authorized result. They produce an unknown receipt and remain reserved for reconciliation.
+
 ## Distribution
 
 This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.x CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.

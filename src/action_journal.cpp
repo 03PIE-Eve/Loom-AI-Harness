@@ -1,0 +1,108 @@
+#include "action_journal.hpp"
+#include <QCryptographicHash>
+#include <QFile>
+#include <QJsonDocument>
+#include <QUuid>
+#include <algorithm>
+#include <filesystem>
+
+namespace action_journal {
+using namespace loom_ai::ports;
+
+QString key(const QString& runId, const QString& actionId)
+{
+    const auto identity = QJsonDocument(QJsonArray{runId, actionId}).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+}
+
+QString path(const QDir& directory, const QString& key)
+{
+    return directory.filePath(key + ".json");
+}
+
+namespace {
+using Status = ActionReceiptStatus;
+
+bool isDigest(const QByteArray& bytes)
+{
+    return bytes.size() == 64 && std::all_of(bytes.cbegin(), bytes.cend(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+bool isGeneration(const QString& value)
+{
+    const auto separator = value.indexOf('/');
+    if (separator != 36 || value.mid(separator + 1).trimmed().isEmpty()) return false;
+    const QUuid generation(value.left(separator));
+    return !generation.isNull() && generation.toString(QUuid::WithoutBraces) == value.left(separator);
+}
+
+Status journalStatus(const QString& value)
+{
+    if (value == "awaiting") return Status::Awaiting;
+    if (value == "dispatching") return Status::Dispatching;
+    if (value == "completed") return Status::Completed;
+    if (value == "denied") return Status::Denied;
+    if (value == "cancelled") return Status::Cancelled;
+    if (value == "failed" || value == "unavailable") return Status::Failed;
+    return Status::Unknown;
+}
+
+ActionReceipt decode(const QJsonObject& document, const QString& runId, const QString& actionId)
+{
+    ActionReceipt receipt;
+    receipt.status = journalStatus(document.value("status").toString());
+    receipt.runId = document.value("run").toString();
+    receipt.actionId = document.value("action").toString();
+    receipt.toolName = document.value("name").toString();
+    receipt.generation = document.value("generation").toString();
+    receipt.materialId = document.value("materialId").toString();
+    receipt.snapshotSha256 = document.value("snapshotSha256").toString().toLatin1();
+    const auto approved = document.value("harnessApproved");
+    const auto checkedOut = document.value("ownerCheckout");
+    if (receipt.status == Status::Unknown || receipt.runId != runId || receipt.actionId != actionId ||
+        receipt.toolName != "read_material" || !isGeneration(receipt.generation) || receipt.materialId.isEmpty() ||
+        !isDigest(receipt.snapshotSha256) || !approved.isBool() || !checkedOut.isBool()) return {};
+    receipt.harnessApproved = approved.toBool();
+    receipt.ownerCheckout = checkedOut.toBool();
+    if (receipt.ownerCheckout && !receipt.harnessApproved) return {};
+    if ((receipt.status == Status::Awaiting || receipt.status == Status::Denied) && receipt.harnessApproved) return {};
+    if (receipt.status == Status::Dispatching && (!receipt.harnessApproved || receipt.ownerCheckout)) return {};
+    if (receipt.status == Status::Completed) {
+        receipt.resultSha256 = document.value("resultSha256").toString().toLatin1();
+        if (document.size() != 11 || !receipt.ownerCheckout || !isDigest(receipt.resultSha256) ||
+            document.value("references").toArray() != QJsonArray{receipt.materialId}) return {};
+        receipt.references.append(receipt.materialId);
+    } else if (document.size() != 9) return {};
+    return receipt;
+}
+}
+
+ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId)
+{
+    if (runId.isEmpty() || actionId.isEmpty()) return {};
+    const auto filename = path(directory, key(runId, actionId));
+    std::error_code ec;
+    const auto fileStatus = std::filesystem::symlink_status(filename.toStdWString(), ec);
+    if (fileStatus.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory) && directory.exists()) {
+        ActionReceipt absent;
+        absent.status = Status::Absent;
+        absent.runId = runId;
+        absent.actionId = actionId;
+        return absent;
+    }
+    if (ec || !std::filesystem::is_regular_file(fileStatus)) return {};
+    QFile file(filename);
+    if (!file.open(QIODevice::ReadOnly) || file.size() > maxReceiptBytes) return {};
+    const auto bytes = file.read(maxReceiptBytes + 1);
+    if (file.error() != QFile::NoError || bytes.size() > maxReceiptBytes || !file.atEnd()) return {};
+    const auto document = QJsonDocument::fromJson(bytes);
+    // The writer uses compact QJsonDocument encoding. Reject duplicate keys
+    // that Qt would otherwise collapse, along with unexpected journal formats.
+    if (!document.isObject() || document.toJson(QJsonDocument::Compact) != bytes) return {};
+    return decode(document.object(), runId, actionId);
+}
+
+} // namespace action_journal

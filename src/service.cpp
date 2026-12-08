@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "action_journal.hpp"
 #include <loom_ai/material_source.hpp>
 #include <QCryptographicHash>
 #include <QDir>
@@ -44,11 +45,6 @@ QString journalDirectory(const std::string& config)
     return QDir(local).filePath(QStringLiteral("loom-ai-harness"));
 }
 
-QString actionKey(const QString& run, const QString& action)
-{
-    return QString::fromLatin1(hash(QJsonDocument(QJsonArray{run, action}).toJson(QJsonDocument::Compact)));
-}
-
 struct Pending {
     ToolAction action;
     Material material;
@@ -68,7 +64,7 @@ struct Pending {
     bool enteringTool = false;
 };
 
-class Harness final : public HarnessPort {
+class Harness final : public HarnessPort, public ActionReceiptPort {
 public:
     explicit Harness(const QString& directory) : dir_(directory), writer_(dir_.filePath("writer.lock"))
     {
@@ -82,6 +78,11 @@ public:
     }
 
     void publish(CancellationToken lifetime) { lifetime_ = std::move(lifetime); }
+    ActionReceipt lookup(const QString& runId, const QString& actionId) const override
+    {
+        return action_journal::lookup(dir_, runId, actionId);
+    }
+
     void attach(ServiceRef<MaterialToolPort> tool, ServiceRef<MaterialSourcePort> source, CancellationToken binding)
     {
         tool_ = std::move(tool);
@@ -125,8 +126,8 @@ public:
         }
         if (!found) return fail(ErrorCode::InvalidArgument, "Material snapshot unavailable");
 
-        const auto key = actionKey(input.runId, action.actionId);
-        if (active_.contains(key) || QFileInfo::exists(path(key)))
+        const auto key = action_journal::key(input.runId, action.actionId);
+        if (active_.contains(key) || lookup(input.runId, action.actionId).status != ActionReceiptStatus::Absent)
             return fail(ErrorCode::ConfigConflict, "Action already recorded; inspect its prior outcome");
         auto p = std::make_shared<Pending>();
         p->action = std::move(action);
@@ -168,7 +169,7 @@ public:
 
     bool answer(const QString& run, const QString& id, bool allow) override
     {
-        const auto key = actionKey(run, id);
+        const auto key = action_journal::key(run, id);
         const auto p = active_.value(key);
         if (!p || p->decided || p->stop.token().isCancellationRequested() || p->caller.isCancellationRequested()) return false;
         p->decided = true;
@@ -235,8 +236,6 @@ private:
         return !catalog.isEmpty() && catalog.front().name == action.name && catalog.front().generation == action.generation;
     }
 
-    QString path(const QString& key) const { return dir_.filePath(key + ".json"); }
-
     void save(const QString& key, const Pending& p, const QString& status) const
     {
         QJsonObject document{{"run", p.action.runId}, {"action", p.action.actionId}, {"name", p.action.name},
@@ -248,7 +247,9 @@ private:
             document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
         }
         const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
-        QSaveFile file(path(key));
+        if (bytes.size() > action_journal::maxReceiptBytes)
+            throw std::runtime_error("Harness action metadata exceeds the journal limit");
+        QSaveFile file(action_journal::path(dir_, key));
         file.setDirectWriteFallback(false);
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             throw std::runtime_error("Cannot commit Harness action journal");
@@ -322,8 +323,10 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         }, "harness lifetime");
         if (!lifetime.hasValue()) return failedTask(lifetime.error());
         auto publication = ctx.provide<HarnessPort>({harnessKey}, service);
-        return publication.hasValue() ? lifetime.value().ready() : failedTask(publication.error());
-    }, {}, {ServiceOutput::of<HarnessPort>({harnessKey})});
+        if (!publication.hasValue()) return failedTask(publication.error());
+        auto receipts = ctx.provide<ActionReceiptPort>({actionReceiptsKey}, service);
+        return receipts.hasValue() ? lifetime.value().ready() : failedTask(receipts.error());
+    }, {}, {ServiceOutput::of<HarnessPort>({harnessKey}), ServiceOutput::of<ActionReceiptPort>({actionReceiptsKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
     Runtime connection([service](Context ctx) {
