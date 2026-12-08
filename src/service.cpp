@@ -1,8 +1,10 @@
 #include "service.hpp"
 #include "action_journal.hpp"
+#include "reminders.hpp"
 #include <loom_ai/material_source.hpp>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDateTime>
 #include <QHash>
 #include <QJsonDocument>
 #include <QLockFile>
@@ -329,6 +331,21 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     }, {}, {ServiceOutput::of<HarnessPort>({harnessKey}), ServiceOutput::of<ActionReceiptPort>({actionReceiptsKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
+    Runtime reminders([](Context ctx) {
+        const auto config = QJsonDocument::fromJson(QByteArray::fromStdString(ctx.config())).object();
+        const auto directory = config.contains("reminderDir") ? config.value("reminderDir").toString() :
+            QDir(journalDirectory(ctx.config())).filePath(QStringLiteral("reminders"));
+        auto reminders = std::make_shared<Reminders>(directory, [] { return QDateTime::currentMSecsSinceEpoch(); });
+        auto lifetime = ctx.effect([reminders](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([reminders] { reminders->retire(); return completedTask(); });
+            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+        }, "reminder lifetime");
+        if (!lifetime.hasValue()) return failedTask(lifetime.error());
+        auto port = ctx.provide<ReminderPort>({reminderKey}, reminders);
+        return port.hasValue() ? lifetime.value().ready() : failedTask(port.error());
+    }, {}, {ServiceOutput::of<ReminderPort>({reminderKey})});
+    auto scheduled = root.inject(reminders, root.config());
+    if (!scheduled.hasValue()) return failedTask(scheduled.error());
     Runtime connection([service](Context ctx) {
         auto tool = ctx.consume<MaterialToolPort>({materialsKey});
         if (!tool.hasValue()) return failedTask(tool.error());

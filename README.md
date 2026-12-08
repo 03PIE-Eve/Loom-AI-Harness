@@ -18,9 +18,19 @@ The workflow runner needs to distinguish a finished read from an interrupted dis
 
 An existing receipt reserves the action. Awaiting and dispatching describe the last durable checkpoint and do not authorize continuing it. An absent receipt is distinguishable from an unreadable, unrecognized or malformed record. Early records that predate the owner-checkout and approval fields cannot prove a completed authorized result. They produce an unknown receipt and remain reserved for reconciliation.
 
+## Conversation reminders
+
+Version 0.3.0 publishes `loom.ai.harness.reminders` from an independent child runtime. A client supplies its history scope, conversation ID, caller-generated reminder ID, title, prompt, first UTC timestamp in milliseconds and interval. Scheduled dates and relative delays both use that timestamp. Zero interval means once. Repeated reminders use a fixed interval of at least 60 seconds. The caller's history scope must be 64 lowercase hexadecimal characters. Reminder IDs may use up to 128 ASCII letters, digits, underscores and hyphens. The conversation ID, title and prompt support up to 256, 160 and 4096 UTF-16 units respectively.
+
+An owner-thread timer commits due occurrences to the local reminder snapshot. After a gap, the latest eligible interval becomes pending. A pending occurrence keeps its timestamp until confirmed or cancelled. The client records delivery in its own history under the exact scope, reminder ID and occurrence timestamp before acknowledging it. Replaying the same definition, cancelling a retained reminder and acknowledging the latest confirmed occurrence are idempotent. The reminder text stays in the local scheduling and notification path.
+
+The default store is `journalDir/reminders`. Set an absolute `reminderDir` in the Harness instance configuration to choose another location. A separate writer lock, version marker, checksum and atomic snapshot replacement protect the store. A read or commit error is reported to the client. A damaged store can be restored from backup with the instance stopped.
+
+Each history scope supports 128 active reminders and the store supports 1024 active reminders in total. Terminal records occupy a separate retention pool for replay. The store retains them for up to 30 days, the latest 128 per scope and the latest 1024 overall. Expiration and trimming run on the next operation or scheduling tick. Cancelled reminders keep any notifications already recorded in the client's history.
+
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.x CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.9 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

@@ -1,0 +1,255 @@
+#include "reminders.hpp"
+#include "service.hpp"
+#include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/qt/scheduler.hpp>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDebug>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include <QThread>
+#include <future>
+#include <stdexcept>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace pr = plugin_runtime;
+using namespace loom_ai::ports;
+using Code = pr::ErrorCode;
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+namespace {
+const QString a(64, 'a'), b(64, 'b');
+constexpr qint64 start = 1800000000000LL, minute = 60000;
+ReminderDefinition def(QString scope, QString id, qint64 first, qint64 interval = 0)
+{
+    return {scope, id, "conversation", "提醒", "只在本地通知中显示的正文", first, interval};
+}
+template<class T> void failure(const pr::Result<T>& result, Code code)
+{
+    CHECK(!result.hasValue() && result.error().code == code);
+}
+ReminderEntry single(ReminderPort& store, const QString& scope)
+{
+    auto data = store.list(scope);
+    CHECK(data.hasValue() && data.value().size() == 1);
+    return data.value().front();
+}
+template<class F> void wait(F ready)
+{
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (!ready() && elapsed.elapsed() < 4000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    CHECK(ready());
+}
+QByteArray read(const QString& path)
+{
+    QFile file(path);
+    CHECK(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+void write(const QString& path, const QByteArray& bytes)
+{
+    QFile file(path);
+    CHECK(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size());
+}
+
+void timing()
+{
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    qint64 now = start;
+    auto clock = [&] { return now; };
+    auto once = def(a, "shared-id", start + minute);
+    auto recurring = def(b, "shared-id", start + minute, minute);
+    {
+        Reminders store(dir.path(), clock);
+        CHECK(store.create(once).hasValue() && store.create(recurring).hasValue());
+        auto changed = once;
+        changed.prompt = "changed";
+        failure(store.create(changed), Code::ConfigConflict);
+        failure(store.create(def(a, "late", now)), Code::InvalidArgument);
+        failure(store.create(def(a, "short", now + 1, minute - 1)), Code::InvalidArgument);
+        failure(store.list(""), Code::InvalidArgument);
+        failure(store.cancel(b, "unknown"), Code::InvalidArgument);
+        CHECK(single(store, b).definition.scope == b && single(store, a).definition.scope == a);
+        now += 4 * minute + 123;
+        auto due = single(store, a);
+        CHECK(due.pendingAtUtcMs == once.firstAtUtcMs && due.nextAtUtcMs == 0 && due.lastAcknowledgedAtUtcMs == 0);
+        auto repeat = single(store, b);
+        CHECK(repeat.pendingAtUtcMs == start + 4 * minute && repeat.nextAtUtcMs == start + 5 * minute);
+        CHECK(store.create(once).hasValue());
+        failure(store.acknowledge(a, once.id, repeat.pendingAtUtcMs), Code::ConfigConflict);
+        CHECK(single(store, a).pendingAtUtcMs == once.firstAtUtcMs);
+    }
+    now += 10 * minute;
+    {
+        Reminders store(dir.path(), clock);
+        CHECK(single(store, a).pendingAtUtcMs == once.firstAtUtcMs);
+        CHECK(single(store, b).pendingAtUtcMs == start + 4 * minute);
+        CHECK(store.acknowledge(a, once.id, once.firstAtUtcMs).hasValue());
+        CHECK(store.create(once).hasValue() && store.acknowledge(a, once.id, once.firstAtUtcMs).hasValue());
+        CHECK(single(store, a).lastAcknowledgedAtUtcMs == once.firstAtUtcMs && !single(store, a).pendingAtUtcMs);
+        auto acknowledged = start + 4 * minute;
+        CHECK(store.acknowledge(b, recurring.id, acknowledged).hasValue());
+        CHECK(single(store, b).pendingAtUtcMs == start + 14 * minute);
+        CHECK(store.acknowledge(b, recurring.id, acknowledged).hasValue());
+        now = start;
+        CHECK(single(store, b).pendingAtUtcMs == start + 14 * minute);
+        CHECK(store.acknowledge(b, recurring.id, start + 14 * minute).hasValue());
+        CHECK(single(store, b).nextAtUtcMs == start + 15 * minute && !single(store, b).pendingAtUtcMs);
+        now = start + 25 * minute;
+    }
+    {
+        Reminders store(dir.path(), clock);
+        CHECK(single(store, b).pendingAtUtcMs == now);
+        CHECK(store.cancel(b, recurring.id).hasValue() && store.cancel(b, recurring.id).hasValue());
+        CHECK(single(store, b).cancelled && !single(store, b).pendingAtUtcMs && !single(store, b).nextAtUtcMs);
+        failure(store.acknowledge(b, recurring.id, now), Code::ConfigConflict);
+        CHECK(store.create(recurring).hasValue() && single(store, b).cancelled);
+        now += 31LL * 24 * 60 * minute;
+        CHECK(store.list(a).value().isEmpty() && store.list(b).value().isEmpty());
+        failure(store.create(once), Code::InvalidArgument);
+    }
+}
+void capacity()
+{
+    QTemporaryDir dir;
+    qint64 now = start;
+    Reminders store(dir.path(), [&] { return now; });
+    for (int i = 0; i < 128; ++i) CHECK(store.create(def(a, QString::number(i), now + 10)).hasValue());
+    failure(store.create(def(a, "extra", now + 1)), Code::StepLimitExceeded);
+    CHECK(store.create(def(b, "extra", now + 1)).hasValue());
+    for (int i = 0; i < 128; ++i) CHECK(store.cancel(a, QString::number(i)).hasValue());
+    CHECK(store.create(def(a, "new", now + 1)).hasValue());
+    ++now;
+    CHECK(store.acknowledge(a, "new", now).hasValue());
+    const auto rows = store.list(a).value();
+    CHECK(rows.size() == 128 && rows.front().definition.id == "1" && rows.back().definition.id == "new");
+}
+
+void recovery()
+{
+    QTemporaryDir dir;
+    qint64 now = start;
+    auto clock = [&] { return now; };
+    const auto fileName = dir.filePath("schedules.json");
+    QByteArray good;
+    {
+        Reminders owner(dir.path(), clock);
+        Reminders other(dir.path(), clock);
+        failure(other.list(a), Code::ConfigConflict);
+        CHECK(owner.create(def(a, "one", now + 1)).hasValue());
+        good = read(fileName);
+        HANDLE pinned = CreateFileW(reinterpret_cast<LPCWSTR>(fileName.utf16()), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(pinned != INVALID_HANDLE_VALUE);
+        ++now;
+        const auto pending = owner.list(a);
+        const auto rejected = owner.create(def(b, "lost", now + 1));
+        CloseHandle(pinned);
+        failure(pending, Code::ConfigIo);
+        failure(rejected, Code::ConfigIo);
+        CHECK(read(fileName) == good && owner.list(b).value().isEmpty());
+        CHECK(single(owner, a).pendingAtUtcMs == now);
+        good = read(fileName);
+        write(fileName, "{broken");
+        failure(owner.list(a), Code::ConfigIo);
+        failure(owner.cancel(a, "one"), Code::ConfigIo);
+        CHECK(read(fileName) == "{broken");
+        write(fileName, good);
+        CHECK(single(owner, a).pendingAtUtcMs == now);
+        auto wrong = std::async(std::launch::async, [&] { return owner.list(a); });
+        failure(wrong.get(), Code::WrongThread);
+        owner.retire();
+        failure(owner.list(a), Code::ServiceRetiring);
+        Reminders again(dir.path(), clock);
+        CHECK(single(again, a).pendingAtUtcMs == now);
+    }
+    auto malformed = QJsonDocument::fromJson(good).object();
+    auto rows = malformed["entries"].toArray();
+    auto first = rows.first().toObject();
+    first["next"] = QString::number(now + 1);
+    rows[0] = first;
+    malformed["entries"] = rows;
+    malformed["sha256"] = QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(rows).toJson(QJsonDocument::Compact),
+        QCryptographicHash::Sha256).toHex());
+    write(fileName, QJsonDocument(malformed).toJson(QJsonDocument::Compact));
+    {
+        Reminders corrupt(dir.path(), clock);
+        failure(corrupt.list(a), Code::ConfigIo);
+        failure(corrupt.create(def(b, "other", now + 1)), Code::ConfigIo);
+    }
+    CHECK(QFile::remove(fileName));
+    Reminders absent(dir.path(), clock);
+    failure(absent.list(a), Code::ConfigIo);
+    CHECK(!QFile::exists(fileName));
+}
+
+void mountedTimer()
+{
+    QTemporaryDir dir;
+    auto scheduler = std::make_shared<pr::qt::QtScheduler>();
+    pr::Kernel kernel(scheduler);
+    const auto registry = kernel.services();
+    const auto runtime = kernel.registerPlugin("reminder-test", activateHarness).value();
+    const auto stateDir = dir.filePath("separate");
+    auto config = QJsonDocument(QJsonObject{{"journalDir", dir.filePath("actions")}, {"reminderDir", stateDir}})
+        .toJson(QJsonDocument::Compact).toStdString();
+    auto owner = kernel.mount(runtime, config).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    auto port = registry.find<ReminderPort>({reminderKey}).value();
+    auto definition = def(a, "clock", QDateTime::currentMSecsSinceEpoch() + 100);
+    CHECK(port.withService([&](ReminderPort& service) { CHECK(service.create(definition).hasValue()); }).hasValue());
+    const auto snapshot = QDir(stateDir).filePath("schedules.json");
+    // No ReminderPort call advances this occurrence; only the actual Qt timer can publish it.
+    wait([&] {
+        auto entries = QJsonDocument::fromJson(read(snapshot)).object()["entries"].toArray();
+        return entries.size() == 1 && entries.first().toObject()["pending"].toString().toLongLong() == definition.firstAtUtcMs;
+    });
+    auto stopped = owner.stop();
+    wait([&] { return stopped.isReady(); });
+    CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue());
+    auto reload = kernel.mount(runtime, config).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
+        CHECK(single(service, a).pendingAtUtcMs == definition.firstAtUtcMs);
+        CHECK(service.acknowledge(a, "clock", definition.firstAtUtcMs).hasValue());
+    }).hasValue());
+    auto secondStop = reload.stop();
+    wait([&] { return secondStop.isReady(); });
+    const auto actionDir = dir.filePath("actions");
+    auto defaultConfig = QJsonDocument(QJsonObject{{"journalDir", actionDir}}).toJson(QJsonDocument::Compact).toStdString();
+    auto defaultStore = kernel.mount(runtime, defaultConfig).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    CHECK(QFile::exists(QDir(actionDir).filePath("reminders/schedules.json")));
+    auto defaultStop = defaultStore.stop();
+    wait([&] { return defaultStop.isReady(); });
+    const auto brokenConfig = QJsonDocument(QJsonObject{{"journalDir", actionDir}, {"reminderDir", "relative"}})
+        .toJson(QJsonDocument::Compact).toStdString();
+    auto damaged = kernel.mount(runtime, brokenConfig).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
+        failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(registry.find<HarnessPort>({harnessKey}).hasValue());
+    auto closed = kernel.close();
+    wait([&] { return closed.isReady(); });
+    CHECK(closed.tryResult()->value().quiescent && scheduler->close().hasValue());
+}
+}
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    try { timing(); capacity(); recovery(); mountedTimer(); }
+    catch (const std::exception& e) { qCritical() << e.what(); return 1; }
+    return 0;
+}
