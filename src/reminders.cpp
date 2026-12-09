@@ -232,7 +232,7 @@ bool prune(Records& rows, qint64 now)
 }
 
 struct Reminders::State {
-    State(const QString& directory, std::function<qint64()> clock)
+    State(const QString& directory, std::function<qint64()> clock, StoreKind kind)
         : path(QDir(directory).filePath("schedules.json")), lock(QDir(directory).filePath("writer.lock")), clock(std::move(clock))
     {
         timer.setSingleShot(true);
@@ -245,8 +245,18 @@ struct Reminders::State {
             lock.setStaleLockTime(0);
             if (!lock.tryLock(0)) fail(pr::ErrorCode::ConfigConflict, "Cannot acquire reminder writer lock");
             const auto marker = QDir(directory).filePath("store.version");
+            const auto reminderVersion = QByteArrayLiteral("1\n");
+            const auto workflowVersion = QByteArrayLiteral("workflow-schedules/1\n");
+            const auto& version = kind == StoreKind::WorkflowSchedules ? workflowVersion : reminderVersion;
             const bool established = QFileInfo::exists(marker);
-            if (established && read(marker) != "1\n") corrupt();
+            if (established) {
+                const auto actual = read(marker);
+                if (actual != version) {
+                    // A different scheduler owns this directory and may still mount it.
+                    if (actual == reminderVersion || actual == workflowVersion) lock.unlock();
+                    corrupt();
+                }
+            }
             if (QFileInfo::exists(path)) {
                 const auto bytes = read(path);
                 rows = restore(bytes);
@@ -257,8 +267,8 @@ struct Reminders::State {
                 save({});
             }
             if (!established) {
-                QSaveFile version(marker);
-                if (!version.open(QIODevice::WriteOnly) || version.write("1\n", 2) != 2 || !version.commit())
+                QSaveFile file(marker);
+                if (!file.open(QIODevice::WriteOnly) || file.write(version) != version.size() || !file.commit())
                     fail(pr::ErrorCode::ConfigIo, "Cannot initialize reminder store");
             }
             arm(this->clock());
@@ -352,7 +362,8 @@ struct Reminders::State {
     }
 };
 
-Reminders::Reminders(QString directory, std::function<qint64()> clock) : state_(std::make_unique<State>(directory, std::move(clock))) {}
+Reminders::Reminders(QString directory, std::function<qint64()> clock, StoreKind kind)
+    : state_(std::make_unique<State>(directory, std::move(clock), kind)) {}
 Reminders::~Reminders() = default;
 void Reminders::retire()
 {

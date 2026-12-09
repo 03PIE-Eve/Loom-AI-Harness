@@ -5,7 +5,8 @@
 
 class Reminders final : public loom_ai::ports::ReminderPort, public loom_ai::ports::ReminderCalendarPort {
 public:
-    explicit Reminders(QString directory, std::function<qint64()> clock);
+    enum class StoreKind { Reminders, WorkflowSchedules };
+    explicit Reminders(QString directory, std::function<qint64()> clock, StoreKind kind = StoreKind::Reminders);
     ~Reminders();
     void retire();
     plugin_runtime::Result<void> create(loom_ai::ports::ReminderDefinition) override;
