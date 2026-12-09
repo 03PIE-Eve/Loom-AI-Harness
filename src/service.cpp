@@ -2,6 +2,7 @@
 #include "action_journal.hpp"
 #include "reminders.hpp"
 #include "workspace_search.hpp"
+#include "workspace_search_artifact.hpp"
 #include <loom_ai/material_source.hpp>
 #include <QCryptographicHash>
 #include <QDir>
@@ -76,6 +77,7 @@ struct WorkspaceExecution {
     QByteArray approvalSha256;
     QString directory;
     std::optional<WorkspaceReadSelection> selection;
+    QByteArray artifactBody;
 };
 
 template<typename Authorization, typename Files>
@@ -110,7 +112,8 @@ struct Pending {
     bool enteringTool = false;
 };
 
-class Harness final : public HarnessPort, public ActionReceiptPort, public WorkspaceSearchToolPort {
+class Harness final : public HarnessPort, public ActionReceiptPort, public WorkspaceSearchToolPort,
+                      public WorkspaceSearchArtifactPort {
 public:
     explicit Harness(const QString& directory) : dir_(directory), writer_(dir_.filePath("writer.lock"))
     {
@@ -127,6 +130,10 @@ public:
     ActionReceipt lookup(const QString& runId, const QString& actionId) const override
     {
         return action_journal::lookup(dir_, runId, actionId);
+    }
+    Result<WorkspaceSearchArtifact> open(const WorkspaceSearchArtifactKey& key) override
+    {
+        return workspace_search_artifact::open(dir_, key);
     }
 
     void attach(ServiceRef<MaterialToolPort> tool, ServiceRef<MaterialSourcePort> source, CancellationToken binding)
@@ -384,7 +391,7 @@ private:
         p->binding = binding->cancellation;
         p->notify = std::move(update);
         p->output = std::move(output);
-        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}, {}, {}, {}, {}});
+        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}, {}, {}, {}, {}, {}});
         auto& route = std::get<Route>(p->workspace->route);
         using Ticket = std::conditional_t<std::is_same_v<Route, ReadRoute>, WorkspaceReadTicket, WorkspaceSearchTicket>;
         std::optional<Result<Ticket>> prepared;
@@ -559,11 +566,11 @@ private:
                     return p->caller.isCancellationRequested() || p->binding.isCancellationRequested() ||
                            p->stop.token().isCancellationRequested() || lifetime_.isCancellationRequested();
                 };
+                const auto resultSha256 = hash(p->toolOutput->text.toUtf8());
                 if (!cancelled()) {
                     error = std::visit([&](auto& route) -> std::optional<ErrorInfo> {
                         using Route = std::decay_t<decltype(route)>;
                         using Receipt = typename Route::ReceiptType;
-                        const auto resultSha256 = hash(p->toolOutput->text.toUtf8());
                         std::optional<Result<void>> accepted;
                         const auto access = route.source.withService([&](typename Route::AuthorizationPort& source) {
                             if constexpr (std::is_same_v<Route, ReadRoute>) {
@@ -584,6 +591,11 @@ private:
                 if (error) {
                     publishedStatus = "failed";
                     save(key, *p, publishedStatus);
+                } else if (!workspace.artifactBody.isEmpty()) {
+                    WorkspaceSearchArtifactKey artifact{{}, p->action.runId, p->action.actionId, workspace.approvalSha256,
+                                                        resultSha256};
+                    artifact.id = workspaceSearchArtifactId(workspace.ticket, artifact);
+                    workspace_search_artifact::save(dir_, artifact, workspace.artifactBody);
                 }
             }
             p->notify({p->action.actionId + '/' + publishedStatus, "tool_" + publishedStatus,
@@ -627,11 +639,17 @@ private:
                             if (!body) throw std::invalid_argument("Workspace read result did not match the authorized snapshot");
                             return QString::fromUtf8(*body);
                         } else {
-                            *route.result = workspace_search::project(*route.result, workspace.directory, route.action.query);
-                            if constexpr (std::is_same_v<Route, LiteralRoute>)
+                            auto projected = workspace_search::project(*route.result, workspace.directory, route.action.query);
+                            if constexpr (std::is_same_v<Route, LiteralRoute>) {
+                                workspace.artifactBody = workspace_search_artifact::body(*route.result, projected);
+                                *route.result = std::move(projected);
                                 return QString::fromUtf8(workspaceSearchToolBody(*route.result));
-                            else
-                                return QString::fromUtf8(workspaceQueryToolBody(route.action.query.kind, *route.result));
+                            } else {
+                                const auto kind = route.action.query.kind;
+                                workspace.artifactBody = workspace_search_artifact::body(kind, *route.result, projected);
+                                *route.result = std::move(projected);
+                                return QString::fromUtf8(workspaceQueryToolBody(kind, *route.result));
+                            }
                         }
                     }, workspace.route);
                     finish(key, p, "completed");
@@ -714,8 +732,11 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         auto publication = ctx.provide<HarnessPort>({harnessKey}, service);
         if (!publication.hasValue()) return failedTask(publication.error());
         auto receipts = ctx.provide<ActionReceiptPort>({actionReceiptsKey}, service);
-        return receipts.hasValue() ? lifetime.value().ready() : failedTask(receipts.error());
-    }, {}, {ServiceOutput::of<HarnessPort>({harnessKey}), ServiceOutput::of<ActionReceiptPort>({actionReceiptsKey})});
+        if (!receipts.hasValue()) return failedTask(receipts.error());
+        auto artifacts = ctx.provide<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey}, service);
+        return artifacts.hasValue() ? lifetime.value().ready() : failedTask(artifacts.error());
+    }, {}, {ServiceOutput::of<HarnessPort>({harnessKey}), ServiceOutput::of<ActionReceiptPort>({actionReceiptsKey}),
+            ServiceOutput::of<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
     Runtime reminders([](Context ctx) {

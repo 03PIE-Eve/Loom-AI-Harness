@@ -1,12 +1,14 @@
 #include "action_journal.hpp"
 #include "service.hpp"
 #include <loom_ai/workspace_query_tool.hpp>
+#include <loom_ai/workspace_search_artifact.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QTemporaryDir>
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 
@@ -37,6 +39,14 @@ template<class T> auto result(const plugin_runtime::Task<T>& task)
 {
     waitFor([&] { return task.isReady(); });
     return task.tryResult();
+}
+
+WorkspaceSearchArtifactKey artifactKey(const QString& run, const QString& action, const WorkspaceSearchScope& scope,
+                                       const QByteArray& projection)
+{
+    WorkspaceSearchArtifactKey key{{}, run, action, workspaceSearchScopeDigest(scope), workspaceSearchArtifactDigest(projection)};
+    key.id = workspaceSearchArtifactId(run, key);
+    return key;
 }
 
 QString receiptPath(const QDir& journal, const QString& run)
@@ -236,6 +246,22 @@ void exercise()
     const auto harnessRuntime = checked(kernel.registerPlugin("harness", activateHarness));
     auto harness = checked(kernel.mount(harnessRuntime, config));
     check(result(harness.whenActiveAfter())->hasValue(), "Harness activation failed");
+    const auto artifacts = [&] { return kernel.services().find<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey}); };
+    const auto openArtifact = [&](const WorkspaceSearchArtifactKey& key) {
+        std::optional<Result<WorkspaceSearchArtifact>> opened;
+        check(checked(artifacts()).withService([&](WorkspaceSearchArtifactPort& port) { opened.emplace(port.open(key)); }).hasValue(),
+              "Workspace search artifacts unavailable");
+        return std::move(*opened);
+    };
+    const auto artifactDocument = [&](const WorkspaceSearchArtifactKey& key) {
+        const auto artifact = checked(openArtifact(key));
+        const auto document = QJsonDocument::fromJson(artifact.body);
+        check(artifact.sha256 == workspaceSearchArtifactDigest(artifact.body) &&
+              document.isObject() && document.toJson(QJsonDocument::Compact) == artifact.body,
+              "Stored results lost their exact digest or UTF-8 representation");
+        return document.object();
+    };
+    const QDir artifactDirectory(QDir(journal.path()).filePath("workspace-search-artifacts"));
     const auto search = [&] { return kernel.services().find<WorkspaceSearchToolPort>({workspaceSearchToolKey}); };
     check(!search().hasValue(), "Harness exposed a search before capability binding");
     auto files = std::make_shared<Files>();
@@ -287,6 +313,30 @@ void exercise()
     source->approvedRun = action.runId;
     check(answer(true) && result(granted)->hasValue() && reply->text.toUtf8() == source->readyBody && reply->references.isEmpty() &&
           source->completed == 1 && files->calls == 1, "Authorized search was not delivered exactly once");
+    const auto literalArtifact = artifactKey(action.runId, action.actionId, source->scope, source->readyBody);
+    const auto literal = artifactDocument(literalArtifact);
+    const auto fullMatches = literal.value("hits").toArray();
+    check(literal.value("kind") == "literal" && literal.value("truncated") == false &&
+          literal.value("skipped_files") == 0 && fullMatches.size() == 39 &&
+          fullMatches.last().toObject().value("line") == 39 &&
+          fullMatches.last().toObject().value("sha256") == QString(64, 'a') &&
+          fullMatches.last().toObject().value("excerpt").toString().size() == 240,
+          "Literal artifact did not preserve all verified native hits");
+    auto wrongKey = literalArtifact;
+    wrongKey.id = "../invalid";
+    check(!openArtifact(wrongKey).hasValue(), "Invalid artifact identifier was accepted");
+    wrongKey = literalArtifact;
+    wrongKey.runId = "another-run";
+    check(!openArtifact(wrongKey).hasValue(), "Artifact opened for the wrong Run");
+    wrongKey = literalArtifact;
+    wrongKey.actionId = "another-action";
+    check(!openArtifact(wrongKey).hasValue(), "Artifact opened for the wrong action");
+    wrongKey = literalArtifact;
+    wrongKey.scopeSha256 = QByteArray(64, 'b');
+    check(!openArtifact(wrongKey).hasValue(), "Artifact opened for the wrong workspace scope");
+    wrongKey = literalArtifact;
+    wrongKey.projectionSha256 = QByteArray(64, 'b');
+    check(!openArtifact(wrongKey).hasValue(), "Artifact opened for the wrong model projection");
     action.actionId = "local-2";
     check(!result(submit())->hasValue() && files->calls == 1, "A second action reused the Run's search grant");
     action.runId = "deny";
@@ -350,7 +400,12 @@ void exercise()
           QJsonDocument::fromJson(reply->text.toUtf8()).object().value("matches").toArray().size() == maxWorkspaceToolMatches,
           "Workspace search result did not respect the match count limit");
     check(kernel.services().find<HarnessPort>({harnessKey}).hasValue(), "Search retirement removed the legacy Harness");
+    const auto persisted = artifactDirectory.entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+    check(persisted.size() == 2 && std::all_of(persisted.cbegin(), persisted.cend(), [](const QString& name) {
+        return name.endsWith(".json");
+    }), "Denied, rejected, cancelled or failed searches left an artifact or temporary file");
     check(checked(*result(harness.stop())).quiescent, "Harness did not release the journal");
+    check(!artifacts().hasValue(), "Retired Harness exposed its private result service");
     harness = checked(kernel.mount(harnessRuntime, config));
     waitFor([&] { return search().hasValue(); });
     port = checked(search());
@@ -358,6 +413,8 @@ void exercise()
     action.actionId = "new-local-action";
     action.generation = description().generation;
     check(!result(submit())->hasValue() && files->calls == 5, "Completed Run dispatched a new search after restart");
+    check(artifactDocument(literalArtifact) == literal && files->calls == 5,
+          "Completed artifact did not reopen after Harness restart without a new search");
 
     const auto query = [&] { return kernel.services().find<WorkspaceQueryToolPort>({workspaceQueryToolKey}); };
     check(!query().hasValue(), "Literal providers exposed typed patterns");
@@ -417,6 +474,12 @@ void exercise()
     const auto paths = QJsonDocument::fromJson(reply->text.toUtf8()).object().value("paths").toArray();
     check(paths.size() == maxWorkspaceToolMatches && paths[0].toObject().value("modified_utc_ms").toDouble() == 1735689600123.0,
           "Glob projection lost path limit or modification time");
+    const auto globProjection = querySource->readyBody;
+    const auto globArtifact = artifactDocument(artifactKey(pattern.runId, pattern.actionId, querySource->scope, globProjection));
+    const auto fullPaths = globArtifact.value("hits").toArray();
+    check(globArtifact.value("kind") == "glob" && fullPaths.size() == 30 &&
+          fullPaths.last().toObject().value("modified_utc_ms") == 1735689600152.0,
+          "Glob artifact lost native paths or modification time");
 
     pattern.query.kind = WorkspaceQueryKind::Regex;
     pattern.query.include = "include-secret*.txt";
@@ -429,6 +492,26 @@ void exercise()
     check(matches.size() < maxWorkspaceToolMatches && matches.at(0).toObject().value("column").toInt() == 2 &&
           matches.at(0).toObject().value("length").toInt() == 3 && querySource->completed == 2,
           "Regex projection lost its byte budget or match span");
+    const auto regexKey = artifactKey(pattern.runId, pattern.actionId, querySource->scope, querySource->readyBody);
+    const auto regexArtifact = artifactDocument(regexKey);
+    const auto fullRegex = regexArtifact.value("hits").toArray();
+    const auto lastRegex = fullRegex.last().toObject();
+    check(regexArtifact.value("kind") == "regex" && fullRegex.size() == 30 && lastRegex.value("column") == 2 &&
+          lastRegex.value("length") == 3 && lastRegex.value("sha256") == QString(64, 'a') &&
+          lastRegex.value("excerpt").toString().startsWith("excerpt-secret"),
+          "Regex artifact lost native positions or excerpts");
+    const auto regexPath = action_journal::path(artifactDirectory, QString::fromLatin1(regexKey.id));
+    QFile tampered(regexPath);
+    check(tampered.open(QIODevice::ReadOnly), "Cannot stage artifact tamper");
+    auto bytes = tampered.readAll();
+    tampered.close();
+    check(bytes.contains("excerpt-secret") && !bytes.contains("pattern-secret") && !bytes.contains("private-root"),
+          "Artifact contains unrelated query or root data");
+    bytes.replace("excerpt-secret", "changed-secret");
+    check(tampered.open(QIODevice::WriteOnly | QIODevice::Truncate) && tampered.write(bytes) == bytes.size(),
+          "Cannot persist artifact tamper");
+    tampered.close();
+    check(!openArtifact(regexKey).hasValue(), "Artifact returned modified output after a digest mismatch");
 
     pattern.runId = "denied-pattern";
     auto deniedPattern = submitQuery();
@@ -475,6 +558,18 @@ void exercise()
     pattern.runId = "stale-pattern";
     check(!result(submitQuery())->hasValue() && queryFiles->calls == 5, "Replacement accepted a retired pattern catalog");
     check(queryCatalog()[0].generation != pattern.generation, "Pattern binding kept the same generation after replacement");
+    pattern.runId = "artifact-write-failure";
+    pattern.generation = queryCatalog()[0].generation;
+    querySource->approvedRun = pattern.runId;
+    queryFiles->hold = false;
+    const auto blockedKey = artifactKey(pattern.runId, pattern.actionId, querySource->scope, globProjection);
+    const auto blockedPath = action_journal::path(artifactDirectory, QString::fromLatin1(blockedKey.id));
+    check(QDir().mkdir(blockedPath), "Cannot block the artifact destination");
+    auto fallback = submitQuery();
+    check(answerQuery(true) && result(fallback)->hasValue() && reply->text.toUtf8() == globProjection &&
+          readReceipt(querySource->journal, pattern.runId).value("status") == "completed" && !openArtifact(blockedKey).hasValue(),
+          "Optional artifact storage failure changed the authorized model result");
+    check(QDir().rmdir(blockedPath), "Cannot remove blocked artifact destination");
     check(checked(*result(kernel.close())).quiescent, "Harness kernel did not close");
 }
 }
