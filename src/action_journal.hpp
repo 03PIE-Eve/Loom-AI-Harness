@@ -7,6 +7,7 @@ namespace action_journal {
 
 inline constexpr qint64 maxReceiptBytes = 64 * 1024;
 QString key(const QString& runId, const QString& actionId);
+QString workspaceReadKey(const QString& runId);
 QString path(const QDir& directory, const QString& key);
 bool vacant(const QDir& directory, const QString& key);
 loom_ai::ports::ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId);
