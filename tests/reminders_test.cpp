@@ -1,6 +1,7 @@
 #include "reminders.hpp"
 #include "service.hpp"
 #include <loom_ai/scheduled_workflow.hpp>
+#include <loom_ai/scheduled_workflow_calendar.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -213,7 +214,15 @@ void mountedTimer()
         .toJson(QJsonDocument::Compact).toStdString();
     auto owner = kernel.mount(runtime, config).value();
     const auto workflows = [&] { return registry.find<ScheduledWorkflowPort>({scheduledWorkflowKey}); };
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
+    const auto recurring = [&] { return registry.find<ScheduledWorkflowCalendarPort>({scheduledWorkflowCalendarKey}); };
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue() && recurring().hasValue(); });
+    const RecurringWorkflowDefinition series{"clock", a, "recurring-conversation",
+        {ReminderCalendarKind::Daily, "UTC", 9, 15, 0, {}}};
+    CHECK(recurring().value().withService([&](ScheduledWorkflowCalendarPort& service) {
+        CHECK(service.create(series).hasValue());
+        const auto entries = service.list(a);
+        CHECK(entries.hasValue() && entries.value().size() == 1 && entries.value().front().nextAtUtcMs > 0);
+    }).hasValue());
     auto port = registry.find<ReminderPort>({reminderKey}).value();
     const auto due = QDateTime::currentMSecsSinceEpoch() + 350;
     auto definition = def(a, "clock", due);
@@ -248,12 +257,23 @@ void mountedTimer()
     });
     CHECK(read(QDir(stateDir).filePath("store.version")) == "1\n");
     CHECK(read(QDir(scheduledDir).filePath("store.version")) == "workflow-schedules/1\n");
-    CHECK(!read(snapshot).contains("workflow-conversation") && !read(workflowSnapshot).contains(definition.prompt.toUtf8()));
+    const auto recurringDirectory = QDir(dir.filePath("actions")).filePath("workflow-recurring-schedules");
+    CHECK(read(QDir(recurringDirectory).filePath("store.version")) == "workflow-recurring-schedules/1\n");
+    const auto recurringSnapshot = read(QDir(recurringDirectory).filePath("schedules.json"));
+    CHECK(recurringSnapshot.contains("recurring-conversation") && !recurringSnapshot.contains(definition.prompt.toUtf8()));
+    CHECK(!read(snapshot).contains("workflow-conversation") && !read(workflowSnapshot).contains("recurring-conversation") &&
+          !read(workflowSnapshot).contains(definition.prompt.toUtf8()));
     auto stopped = owner.stop();
     wait([&] { return stopped.isReady(); });
-    CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue() && !workflows().hasValue());
+    CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue() &&
+          !workflows().hasValue() && !recurring().hasValue());
     auto reload = kernel.mount(runtime, config).value();
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue() && recurring().hasValue(); });
+    CHECK(recurring().value().withService([&](ScheduledWorkflowCalendarPort& service) {
+        const auto entries = service.list(a);
+        CHECK(entries.hasValue() && entries.value().size() == 1 && entries.value().front().definition.conversationId == series.conversationId);
+        CHECK(service.cancel(a, series.id).hasValue());
+    }).hasValue());
     CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
         CHECK(singleWorkflow(service, a).pendingAtUtcMs == due);
         failure(service.acknowledge(a, scheduled.id, due + 1), Code::ConfigConflict);
@@ -317,6 +337,27 @@ void mountedTimer()
     wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
     CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
         failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
+        CHECK(service.list(a).hasValue());
+    }).hasValue());
+    CHECK(registry.find<HarnessPort>({harnessKey}).hasValue());
+    auto invalidWorkflowStop = invalidWorkflow.stop();
+    wait([&] { return invalidWorkflowStop.isReady(); });
+    CHECK(invalidWorkflowStop.tryResult()->value().quiescent);
+
+    const auto invalidRecurringDir = dir.filePath("invalid-recurring");
+    CHECK(QDir().mkpath(invalidRecurringDir));
+    write(QDir(invalidRecurringDir).filePath("workflow-recurring-schedules"), QByteArrayLiteral("not a directory"));
+    const auto invalidRecurringConfig = QJsonDocument(QJsonObject{{"journalDir", invalidRecurringDir}})
+        .toJson(QJsonDocument::Compact).toStdString();
+    auto badRecurring = kernel.mount(runtime, invalidRecurringConfig).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue() && recurring().hasValue(); });
+    CHECK(recurring().value().withService([&](ScheduledWorkflowCalendarPort& service) {
+        failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        CHECK(service.list(a).hasValue());
     }).hasValue());
     CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
         CHECK(service.list(a).hasValue());

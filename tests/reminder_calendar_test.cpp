@@ -1,4 +1,5 @@
 #include "reminders.hpp"
+#include "recurring_workflows.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -129,6 +130,74 @@ void durable()
         CHECK(store.listCalendar(scope).error().code == pr::ErrorCode::ServiceRetiring);
     }
 }
+void recurringWorkflows()
+{
+    QTemporaryDir directory;
+    CHECK(directory.isValid());
+    const auto anotherScope = QString(64, 'd');
+    const RecurringWorkflowDefinition series{"series", scope, "workflow-chat", cron("*/5 * * * *")};
+    qint64 now = utc("2026-12-10T00:03:12");
+    const auto first = utc("2026-12-10T00:05:00");
+    const auto second = utc("2026-12-10T00:10:00");
+    const auto catchup = utc("2026-12-10T00:25:00");
+    const auto next = utc("2026-12-10T00:30:00");
+    auto clock = [&] { return now; };
+    const auto current = [&](RecurringWorkflows& schedule) {
+        const auto view = schedule.list(scope);
+        CHECK(view.hasValue() && view.value().size() == 1);
+        const auto item = view.value().front();
+        CHECK(item.definition.id == series.id && item.definition.scope == series.scope &&
+              item.definition.conversationId == series.conversationId &&
+              item.definition.rule.kind == ReminderCalendarKind::Cron &&
+              item.definition.rule.expression == series.rule.expression && item.definition.rule.timeZone == "UTC" &&
+              item.firstAtUtcMs == first);
+        return item;
+    };
+    {
+        RecurringWorkflows schedule(directory.path(), clock);
+        CHECK(schedule.create(series).hasValue() && schedule.create(series).hasValue());
+        CHECK(schedule.list(anotherScope).value().isEmpty());
+        CHECK(schedule.cancel(anotherScope, series.id).error().code == pr::ErrorCode::InvalidArgument);
+        CHECK(schedule.acknowledge(anotherScope, series.id, first).error().code == pr::ErrorCode::InvalidArgument);
+        CHECK(schedule.acknowledge(scope, series.id, first).error().code == pr::ErrorCode::ConfigConflict);
+        auto changed = series;
+        changed.rule = daily(9, 15);
+        CHECK(schedule.create(changed).error().code == pr::ErrorCode::ConfigConflict);
+        auto item = current(schedule);
+        CHECK(item.nextAtUtcMs == first && !item.pendingAtUtcMs && !item.lastAcknowledgedAtUtcMs && !item.cancelled);
+        CHECK(QJsonDocument::fromJson(snapshot(directory)).object()["format"].toInt() == 2);
+        now = first + 1;
+        item = current(schedule);
+        CHECK(item.pendingAtUtcMs == first && item.nextAtUtcMs == second && !item.lastAcknowledgedAtUtcMs);
+    }
+    now = utc("2026-12-10T00:28:03");
+    {
+        RecurringWorkflows schedule(directory.path(), clock);
+        auto item = current(schedule);
+        CHECK(item.pendingAtUtcMs == first && item.nextAtUtcMs == second);
+        CHECK(schedule.acknowledge(scope, series.id, catchup).error().code == pr::ErrorCode::ConfigConflict);
+        CHECK(schedule.acknowledge(scope, series.id, first).hasValue());
+        CHECK(schedule.acknowledge(scope, series.id, first).hasValue());
+        item = current(schedule);
+        CHECK(item.pendingAtUtcMs == catchup && item.nextAtUtcMs == next && item.lastAcknowledgedAtUtcMs == first);
+        CHECK(schedule.acknowledge(scope, series.id, catchup).hasValue());
+        now = utc("2026-12-10T00:01:00");
+        item = current(schedule);
+        CHECK(!item.pendingAtUtcMs && item.nextAtUtcMs == next && item.lastAcknowledgedAtUtcMs == catchup);
+        CHECK(schedule.cancel(scope, series.id).hasValue() && schedule.cancel(scope, series.id).hasValue());
+    }
+    {
+        Reminders reminders(directory.path(), clock);
+        CHECK(reminders.list(scope).error().code == pr::ErrorCode::ConfigIo);
+        RecurringWorkflows schedule(directory.path(), clock);
+        const auto item = current(schedule);
+        CHECK(item.cancelled && !item.pendingAtUtcMs && !item.nextAtUtcMs && item.lastAcknowledgedAtUtcMs == catchup);
+        CHECK(schedule.create(series).hasValue() && current(schedule).cancelled);
+        CHECK(schedule.acknowledge(scope, series.id, next).error().code == pr::ErrorCode::ConfigConflict);
+        schedule.retire();
+        CHECK(schedule.list(scope).error().code == pr::ErrorCode::ServiceRetiring);
+    }
+}
 void rejection()
 {
     QTemporaryDir dir;
@@ -176,7 +245,7 @@ void damagedCalendar()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { calendarRules(); durable(); rejection(); damagedCalendar(); }
+    try { calendarRules(); durable(); recurringWorkflows(); rejection(); damagedCalendar(); }
     catch (const std::exception& e) { qCritical() << e.what(); return 1; }
     return 0;
 }

@@ -247,13 +247,19 @@ struct Reminders::State {
             const auto marker = QDir(directory).filePath("store.version");
             const auto reminderVersion = QByteArrayLiteral("1\n");
             const auto workflowVersion = QByteArrayLiteral("workflow-schedules/1\n");
-            const auto& version = kind == StoreKind::WorkflowSchedules ? workflowVersion : reminderVersion;
+            const auto recurringVersion = QByteArrayLiteral("workflow-recurring-schedules/1\n");
+            QByteArray version;
+            switch (kind) {
+            case StoreKind::Reminders: version = reminderVersion; break;
+            case StoreKind::WorkflowSchedules: version = workflowVersion; break;
+            case StoreKind::RecurringWorkflowSchedules: version = recurringVersion; break;
+            }
             const bool established = QFileInfo::exists(marker);
             if (established) {
                 const auto actual = read(marker);
                 if (actual != version) {
                     // A different scheduler owns this directory and may still mount it.
-                    if (actual == reminderVersion || actual == workflowVersion) lock.unlock();
+                    if (actual == reminderVersion || actual == workflowVersion || actual == recurringVersion) lock.unlock();
                     corrupt();
                 }
             }

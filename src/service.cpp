@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "action_journal.hpp"
+#include "recurring_workflows.hpp"
 #include "reminders.hpp"
 #include "workspace_search.hpp"
 #include "workspace_search_artifact.hpp"
@@ -817,6 +818,19 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     }, {}, {ServiceOutput::of<ScheduledWorkflowPort>({scheduledWorkflowKey})});
     auto workflowScheduled = root.inject(workflowSchedules, root.config());
     if (!workflowScheduled.hasValue()) return failedTask(workflowScheduled.error());
+    Runtime recurringWorkflowSchedules([](Context ctx) {
+        const auto directory = QDir(journalDirectory(ctx.config())).filePath(QStringLiteral("workflow-recurring-schedules"));
+        auto workflows = std::make_shared<RecurringWorkflows>(directory, [] { return QDateTime::currentMSecsSinceEpoch(); });
+        auto lifetime = ctx.effect([workflows](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([workflows] { workflows->retire(); return completedTask(); });
+            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+        }, "recurring workflow schedule lifetime");
+        if (!lifetime.hasValue()) return failedTask(lifetime.error());
+        auto port = ctx.provide<ScheduledWorkflowCalendarPort>({scheduledWorkflowCalendarKey}, workflows);
+        return port.hasValue() ? lifetime.value().ready() : failedTask(port.error());
+    }, {}, {ServiceOutput::of<ScheduledWorkflowCalendarPort>({scheduledWorkflowCalendarKey})});
+    auto recurring = root.inject(recurringWorkflowSchedules, root.config());
+    if (!recurring.hasValue()) return failedTask(recurring.error());
     Runtime connection([service](Context ctx) {
         auto tool = ctx.consume<MaterialToolPort>({materialsKey});
         if (!tool.hasValue()) return failedTask(tool.error());
