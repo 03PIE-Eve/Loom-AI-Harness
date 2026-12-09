@@ -9,10 +9,22 @@
 namespace action_journal {
 using namespace loom_ai::ports;
 
+namespace {
+QString identityKey(const QJsonArray& fields)
+{
+    const auto identity = QJsonDocument(fields).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+}
+}
+
 QString key(const QString& runId, const QString& actionId)
 {
-    const auto identity = QJsonDocument(QJsonArray{runId, actionId}).toJson(QJsonDocument::Compact);
-    return QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+    return identityKey({runId, actionId});
+}
+
+QString workspaceReadKey(const QString& runId)
+{
+    return identityKey({runId, QString{}, QStringLiteral("workspace-read")});
 }
 
 QString path(const QDir& directory, const QString& key)

@@ -81,6 +81,25 @@ bool validAction(const WorkspaceQueryAction& action)
     return validActionIds(action) && validWorkspaceQuerySpec(action.query);
 }
 
+bool validAction(const WorkspaceReadAction& action)
+{
+    return validActionIds(action) && validWorkspaceReadPath(action.relativeFile);
+}
+
+bool validScope(const WorkspaceSearchScope& scope)
+{
+    return !scope.workspaceId.isEmpty() && QDir::isAbsolutePath(scope.root.path) &&
+           !scope.root.identity.isEmpty() && validDirectory(scope.relativeDirectory);
+}
+
+bool validSelection(const WorkspaceReadAction& action, const WorkspaceReadSelection& selection)
+{
+    if (!validScope(selection.scope) || selection.relativeFile != action.relativeFile || selection.firstLine < 1 ||
+        (!selection.expectedSha256.isEmpty() && !validDigest(selection.expectedSha256))) return false;
+    const auto& directory = selection.scope.relativeDirectory;
+    return directory.isEmpty() || selection.relativeFile.startsWith(directory + '/');
+}
+
 QByteArray queryDigest(const WorkspaceQuerySpec& query)
 {
     const auto bytes = QJsonDocument(QJsonArray{workspaceQueryToolName(query.kind), query.pattern, query.include})
