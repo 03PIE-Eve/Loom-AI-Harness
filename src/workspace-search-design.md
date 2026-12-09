@@ -1,0 +1,5 @@
+# Workspace search action lifecycle
+
+The Harness reuses its existing pending action, decision, checkpoint and cancellation path for search. An optional child binds the LLM's search authorization service and Files' search service. Their binding creates a search generation independent of the material reader. The Harness gives Files the approved root and directory after saving its dispatch checkpoint. It stores search receipts under the Run with both action identifiers and digests. Search paths, queries and excerpts stay outside the journal.
+
+The search provider returns a bounded set of matches. Harness checks containment and file digests, then projects the same bounded result for the model body and the LLM's verified navigation. It commits the completion receipt before handing the result back to the LLM's authorization service and resolving the tool call. The existing material recovery port continues to read material receipts. An optional search binding can retire while material actions and reminders remain available.

@@ -1,6 +1,7 @@
 #include "service.hpp"
 #include "action_journal.hpp"
 #include "reminders.hpp"
+#include "workspace_search.hpp"
 #include <loom_ai/material_source.hpp>
 #include <QCryptographicHash>
 #include <QDir>
@@ -14,6 +15,7 @@
 #include <QUuid>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace plugin_runtime;
@@ -47,11 +49,21 @@ QString journalDirectory(const std::string& config)
     return QDir(local).filePath(QStringLiteral("loom-ai-harness"));
 }
 
+struct SearchExecution {
+    WorkspaceSearchAction action;
+    WorkspaceSearchTicket ticket;
+    ServiceRef<WorkspaceSearchAuthorizationPort> source;
+    ServiceRef<WorkspaceSearchPort> files;
+    std::shared_ptr<WorkspaceMatches> matches;
+    QString directory;
+};
+
 struct Pending {
     ToolAction action;
     Material material;
     QString ticket;
     std::optional<ServiceRef<MaterialSourcePort>> source;
+    std::optional<SearchExecution> search;
     CancellationToken caller;
     CancellationToken binding;
     CancellationSource stop;
@@ -66,7 +78,7 @@ struct Pending {
     bool enteringTool = false;
 };
 
-class Harness final : public HarnessPort, public ActionReceiptPort {
+class Harness final : public HarnessPort, public ActionReceiptPort, public WorkspaceSearchToolPort {
 public:
     explicit Harness(const QString& directory) : dir_(directory), writer_(dir_.filePath("writer.lock"))
     {
@@ -96,8 +108,36 @@ public:
     {
         tool_.reset();
         source_.reset();
-        for (const auto& p : active_.values()) p->stop.requestCancel();
+        for (const auto& p : active_.values()) if (!p->search) p->stop.requestCancel();
         poll();
+    }
+
+    void attachSearch(ServiceRef<WorkspaceSearchAuthorizationPort> source, ServiceRef<WorkspaceSearchPort> files,
+                      CancellationToken binding)
+    {
+        searchSource_ = std::move(source);
+        searchFiles_ = std::move(files);
+        searchBinding_ = std::move(binding);
+        searchGeneration_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    }
+
+    void detachSearch()
+    {
+        searchSource_.reset();
+        searchFiles_.reset();
+        for (const auto& p : active_.values()) if (p->search) p->stop.requestCancel();
+        poll();
+    }
+
+    ToolDescription describe() const override
+    {
+        if (!searchSource_ || !searchFiles_ || lifetime_.isCancellationRequested() || searchBinding_.isCancellationRequested()) return {};
+        const QJsonObject query{{"type", "string"}, {"description", "One single-line literal text query"}};
+        const QJsonObject parameters{{"type", "object"}, {"additionalProperties", false},
+                                     {"properties", QJsonObject{{"query", query}}}, {"required", QJsonArray{"query"}}};
+        return {workspaceSearchToolName, searchGeneration_, {{"name", workspaceSearchToolName},
+            {"description", "Find literal text in the workspace directory authorized for this turn. This requires user approval."},
+            {"parameters", parameters}}};
     }
 
     QVector<ToolDescription> tools() const override
@@ -150,23 +190,41 @@ public:
             discard(*p);
             return fail(ErrorCode::OperationCancelled, "Prepared material scope expired");
         }
-        try {
-            save(key, *p, "awaiting");
-            active_.insert(key, p);
-            timer_.start();
-            p->notify({p->action.actionId, "approval_requested",
-                       QStringLiteral("允许只读访问 %1（%2）？").arg(p->material.name, p->material.id)});
-        } catch (const std::exception& error) {
-            // An observer may synchronously answer before it throws. An actual
-            // invocation must drain before the public promise can settle.
-            p->stop.requestCancel();
-            if (!p->invocation) {
-                active_.remove(key);
-                discard(*p);
-                p->done.reject(makeError(ErrorCode::CallbackFailed, error.what()));
-            }
+        return announce(key, p, QStringLiteral("允许只读访问 %1（%2）？").arg(p->material.name, p->material.id));
+    }
+
+    Operation execute(WorkspaceSearchAction action, CancellationToken cancel, Update update, std::shared_ptr<ToolReply> output) override
+    {
+        if (!output || !update || !workspace_search::validAction(action))
+            return fail(ErrorCode::InvalidArgument, "Invalid workspace search action");
+        if (cancel.isCancellationRequested()) return fail(ErrorCode::OperationCancelled, "Run cancelled");
+        if (describe().generation != action.generation) return fail(ErrorCode::ServiceRetiring, "Workspace search generation unavailable");
+        const auto key = action_journal::key(action.runId, action.actionId);
+        const auto receipt = searchJournalKey(action.runId);
+        if (active_.contains(key) || !action_journal::vacant(dir_, receipt))
+            return fail(ErrorCode::ConfigConflict, "Workspace search already recorded for Run");
+        auto p = std::make_shared<Pending>();
+        p->action = {action.runId, action.actionId, workspaceSearchToolName, action.generation, {}};
+        p->caller = cancel;
+        p->binding = searchBinding_;
+        p->notify = std::move(update);
+        p->output = std::move(output);
+        p->search.emplace(SearchExecution{std::move(action), {}, *searchSource_, *searchFiles_, std::make_shared<WorkspaceMatches>(), {}});
+        auto& search = *p->search;
+        std::optional<Result<WorkspaceSearchTicket>> prepared;
+        const auto access = search.source.withService([&](WorkspaceSearchAuthorizationPort& source) {
+            prepared.emplace(source.prepare(search.action));
+        });
+        if (!access.hasValue()) return failedTask(access.error());
+        if (!prepared->hasValue()) return failedTask(prepared->error());
+        search.ticket = prepared->value();
+        if (search.ticket.id.isEmpty() || !workspace_search::validDigest(search.ticket.scopeSha256) ||
+            p->binding.isCancellationRequested() || cancel.isCancellationRequested() || !available(*p) ||
+            !action_journal::vacant(dir_, receipt) || active_.contains(key)) {
+            discard(*p);
+            return fail(ErrorCode::OperationCancelled, "Prepared workspace search expired");
         }
-        return p->done.task();
+        return announce(key, p, QStringLiteral("允许本轮在所选工作区内查找文字？"));
     }
 
     bool answer(const QString& run, const QString& id, bool allow) override
@@ -175,18 +233,29 @@ public:
         const auto p = active_.value(key);
         if (!p || p->decided || p->stop.token().isCancellationRequested() || p->caller.isCancellationRequested()) return false;
         p->decided = true;
-        if (!allow || !available(p->action)) {
+        if (!allow || !available(*p)) {
             finish(key, p, allow ? "unavailable" : "denied",
                    makeError(allow ? ErrorCode::ServiceRetiring : ErrorCode::OperationCancelled,
-                             allow ? "Tool generation unavailable" : "Material read denied"));
+                             allow ? "Tool generation unavailable" : (p->search ? "Workspace search denied" : "Material read denied")));
             return !allow;
         }
         try {
-            const auto ref = *tool_;
             p->enteringTool = true;
             // If this checkpoint cannot be committed, no snapshot is retrieved.
             p->approved = true;
             save(key, *p, "dispatching");
+            if (p->search) {
+                auto operation = dispatchSearch(*p);
+                p->enteringTool = false;
+                if (!operation.hasValue()) {
+                    finish(key, p, "unavailable", operation.error());
+                    return false;
+                }
+                p->invocation.emplace(operation.value());
+                poll();
+                return true;
+            }
+            const auto ref = *tool_;
             std::optional<Result<Material>> checked;
             const auto access = p->source->withService([&](MaterialSourcePort& source) {
                 checked.emplace(source.checkout(run, id, p->ticket));
@@ -223,8 +292,60 @@ public:
     }
 
 private:
+    static QString searchJournalKey(const QString& runId) { return action_journal::key(runId, QString{}); }
+
+    Operation announce(const QString& key, const std::shared_ptr<Pending>& p, QString label)
+    {
+        try {
+            save(key, *p, "awaiting");
+            active_.insert(key, p);
+            timer_.start();
+            p->notify({p->action.actionId, "approval_requested", std::move(label)});
+        } catch (const std::exception& error) {
+            // A synchronous decision can already have started an invocation.
+            p->stop.requestCancel();
+            if (!p->invocation) {
+                active_.remove(key);
+                discard(*p);
+                p->done.reject(makeError(ErrorCode::CallbackFailed, error.what()));
+            }
+        }
+        return p->done.task();
+    }
+
+    static Result<Operation> dispatchSearch(Pending& p)
+    {
+        auto& search = *p.search;
+        std::optional<Result<WorkspaceSearchScope>> checked;
+        const auto access = search.source.withService([&](WorkspaceSearchAuthorizationPort& source) {
+            checked.emplace(source.checkout(search.action, search.ticket.id));
+        });
+        if (!access.hasValue()) return Result<Operation>::failure(access.error());
+        if (!checked->hasValue()) return Result<Operation>::failure(checked->error());
+        auto scope = checked->value();
+        if (scope.workspaceId.isEmpty() || !QDir::isAbsolutePath(scope.root.path) || scope.root.identity.isEmpty() ||
+            !workspace_search::validDirectory(scope.relativeDirectory) || workspaceSearchScopeDigest(scope) != search.ticket.scopeSha256)
+            return Result<Operation>::failure(makeError(ErrorCode::InvalidArgument, "Workspace search scope changed after approval"));
+        p.checkedOut = true;
+        search.directory = scope.relativeDirectory;
+        auto operation = search.files.invoke([scope = std::move(scope), query = search.action.query, output = search.matches,
+                                               caller = p.caller, stop = p.stop.token(), binding = p.binding](WorkspaceSearchPort& files) mutable {
+            if (caller.isCancellationRequested() || stop.isCancellationRequested() || binding.isCancellationRequested())
+                return fail(ErrorCode::OperationCancelled, "Workspace search cancelled");
+            return files.search(std::move(scope.root), std::move(scope.relativeDirectory), std::move(query), stop, std::move(output));
+        });
+        return Result<Operation>::success(std::move(operation));
+    }
+
     static void discard(Pending& p)
     {
+        if (p.search) {
+            auto& search = *p.search;
+            if (search.ticket.id.isEmpty()) return;
+            const auto ticket = std::exchange(search.ticket.id, {});
+            search.source.withService([&](WorkspaceSearchAuthorizationPort& source) { source.discard(search.action, ticket); });
+            return;
+        }
         if (!p.source || p.ticket.isEmpty()) return;
         p.source->withService([&](MaterialSourcePort& source) {
             source.discard(p.action.runId, p.action.actionId, p.ticket);
@@ -238,20 +359,30 @@ private:
         return !catalog.isEmpty() && catalog.front().name == action.name && catalog.front().generation == action.generation;
     }
 
+    bool available(const Pending& p) const
+    {
+        return p.search ? describe().generation == p.action.generation : available(p.action);
+    }
+
     void save(const QString& key, const Pending& p, const QString& status) const
     {
         QJsonObject document{{"run", p.action.runId}, {"action", p.action.actionId}, {"name", p.action.name},
-                             {"generation", p.action.generation}, {"materialId", p.material.id},
-                             {"snapshotSha256", QString::fromLatin1(p.material.sha256)}, {"status", status},
+                             {"generation", p.action.generation}, {"status", status},
                              {"harnessApproved", p.approved}, {"ownerCheckout", p.checkedOut}};
-        if (status == "completed") {
-            document.insert("resultSha256", QString::fromLatin1(hash(p.toolOutput->text.toUtf8())));
-            document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
+        if (p.search) {
+            document.insert("wireCallId", p.search->action.wireCallId);
+            document.insert("scopeSha256", QString::fromLatin1(p.search->ticket.scopeSha256));
+        } else {
+            document.insert("materialId", p.material.id);
+            document.insert("snapshotSha256", QString::fromLatin1(p.material.sha256));
+            if (status == "completed") document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
         }
+        if (status == "completed")
+            document.insert("resultSha256", QString::fromLatin1(hash(p.toolOutput->text.toUtf8())));
         const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
         if (bytes.size() > action_journal::maxReceiptBytes)
             throw std::runtime_error("Harness action metadata exceeds the journal limit");
-        QSaveFile file(action_journal::path(dir_, key));
+        QSaveFile file(action_journal::path(dir_, p.search ? searchJournalKey(p.action.runId) : key));
         file.setDirectWriteFallback(false);
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             throw std::runtime_error("Cannot commit Harness action journal");
@@ -261,14 +392,34 @@ private:
                 std::optional<ErrorInfo> error = {})
     {
         active_.remove(key);
-        discard(*p);
+        if (!p->search) discard(*p);
         try {
             save(key, *p, status);
-            p->notify({p->action.actionId + '/' + status, "tool_" + status, p->action.name + " · " + status});
+            auto publishedStatus = status;
+            if (!error && p->search) {
+                auto& search = *p->search;
+                WorkspaceSearchReceipt receipt{search.action, search.ticket.scopeSha256, hash(p->toolOutput->text.toUtf8())};
+                std::optional<Result<void>> accepted;
+                const auto access = search.source.withService([&](WorkspaceSearchAuthorizationPort& source) {
+                    accepted.emplace(source.complete(receipt, search.ticket.id, *search.matches));
+                });
+                if (!access.hasValue()) error = access.error();
+                else if (!accepted->hasValue()) error = accepted->error();
+                if (!error && (p->caller.isCancellationRequested() || p->binding.isCancellationRequested() ||
+                               lifetime_.isCancellationRequested()))
+                    error = makeError(ErrorCode::OperationCancelled, "Workspace search retired during delivery");
+                if (error) {
+                    publishedStatus = "failed";
+                    save(key, *p, publishedStatus);
+                }
+            }
+            p->notify({p->action.actionId + '/' + publishedStatus, "tool_" + publishedStatus,
+                       p->action.name + " · " + publishedStatus});
             if (!error) *p->output = *p->toolOutput;
         } catch (const std::exception& e) {
             error = makeError(ErrorCode::CallbackFailed, e.what());
         }
+        if (p->search) discard(*p);
         if (error) p->done.reject(std::move(*error));
         else p->done.resolve();
     }
@@ -283,15 +434,26 @@ private:
             if (p->caller.isCancellationRequested() || p->binding.isCancellationRequested()
                 || lifetime_.isCancellationRequested()) p->stop.requestCancel();
             const bool cancelled = p->stop.token().isCancellationRequested();
+            const auto cancelReason = p->search ? "Workspace search cancelled" : "Read cancelled";
             if (p->enteringTool) continue;
             if (!p->invocation) {
-                if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, "Read cancelled"));
+                if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, cancelReason));
                 continue;
             }
             const auto result = p->invocation->tryResult();
             if (!result) continue;
-            if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, "Read cancelled"));
+            if (cancelled) finish(key, p, "cancelled", makeError(ErrorCode::OperationCancelled, cancelReason));
             else if (!result->hasValue()) finish(key, p, "failed", result->error());
+            else if (p->search) {
+                try {
+                    auto& search = *p->search;
+                    *search.matches = workspace_search::project(*search.matches, search.directory, search.action.query);
+                    p->toolOutput->text = QString::fromUtf8(workspaceSearchToolBody(*search.matches));
+                    finish(key, p, "completed");
+                } catch (const std::exception& error) {
+                    finish(key, p, "failed", makeError(ErrorCode::AbiProtocol, error.what()));
+                }
+            }
             else if (p->toolOutput->references != QStringList{p->material.id})
                 finish(key, p, "failed", makeError(ErrorCode::InvalidArgument, "Tool returned an unexpected reference"));
             else finish(key, p, "completed");
@@ -306,6 +468,10 @@ private:
     QString bindingId_;
     std::optional<ServiceRef<MaterialToolPort>> tool_;
     std::optional<ServiceRef<MaterialSourcePort>> source_;
+    std::optional<ServiceRef<WorkspaceSearchAuthorizationPort>> searchSource_;
+    std::optional<ServiceRef<WorkspaceSearchPort>> searchFiles_;
+    CancellationToken searchBinding_;
+    QString searchGeneration_;
     QHash<QString, std::shared_ptr<Pending>> active_;
 };
 } // namespace
@@ -320,7 +486,7 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     Runtime publisher([service](Context ctx) {
         auto lifetime = ctx.effect([service](EffectSetupContext setup) {
             service->publish(setup.cancellation());
-            auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
+            auto cleanup = setup.addCleanup([service] { service->detach(); service->detachSearch(); return completedTask(); });
             return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
         }, "harness lifetime");
         if (!lifetime.hasValue()) return failedTask(lifetime.error());
@@ -361,5 +527,24 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         return attached.hasValue() ? attached.value().ready() : failedTask(attached.error());
     }, {ServiceRequirement::of<MaterialToolPort>({materialsKey}), ServiceRequirement::of<MaterialSourcePort>({materialSourceKey})});
     auto attached = root.inject(connection);
-    return attached.hasValue() ? completedTask() : failedTask(attached.error());
+    if (!attached.hasValue()) return failedTask(attached.error());
+    Runtime search([service](Context ctx) {
+        auto files = ctx.consume<WorkspaceSearchPort>({workspaceSearchKey});
+        if (!files.hasValue()) return failedTask(files.error());
+        auto source = ctx.consume<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey});
+        if (!source.hasValue()) return failedTask(source.error());
+        auto binding = ctx.effect([service, files = files.value(), source = source.value()](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([service] { service->detachSearch(); return completedTask(); });
+            if (!cleanup.hasValue()) return failedTask(cleanup.error());
+            service->attachSearch(source, files, setup.cancellation());
+            return completedTask();
+        }, "workspace search binding");
+        if (!binding.hasValue()) return failedTask(binding.error());
+        auto tool = ctx.provide<WorkspaceSearchToolPort>({workspaceSearchToolKey}, service);
+        return tool.hasValue() ? binding.value().ready() : failedTask(tool.error());
+    }, {ServiceRequirement::of<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey}),
+        ServiceRequirement::of<WorkspaceSearchPort>({workspaceSearchKey})},
+       {ServiceOutput::of<WorkspaceSearchToolPort>({workspaceSearchToolKey})});
+    auto searchAttached = root.inject(search);
+    return searchAttached.hasValue() ? completedTask() : failedTask(searchAttached.error());
 }

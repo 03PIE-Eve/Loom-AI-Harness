@@ -20,6 +20,14 @@ QString path(const QDir& directory, const QString& key)
     return directory.filePath(key + ".json");
 }
 
+bool vacant(const QDir& directory, const QString& key)
+{
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path(directory, key).toStdWString(), error);
+    return status.type() == std::filesystem::file_type::not_found &&
+           (!error || error == std::errc::no_such_file_or_directory) && directory.exists();
+}
+
 namespace {
 using Status = ActionReceiptStatus;
 
