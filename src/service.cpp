@@ -4,6 +4,7 @@
 #include "workspace_search.hpp"
 #include "workspace_search_artifact.hpp"
 #include <loom_ai/material_source.hpp>
+#include <loom_ai/scheduled_workflow.hpp>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDateTime>
@@ -707,6 +708,53 @@ public:
 private:
     std::shared_ptr<Harness> service_;
 };
+
+class ScheduledWorkflows final : public ScheduledWorkflowPort {
+public:
+    explicit ScheduledWorkflows(QString directory)
+        : reminders_(std::move(directory), [] { return QDateTime::currentMSecsSinceEpoch(); },
+                     Reminders::StoreKind::WorkflowSchedules) {}
+
+    void retire() { reminders_.retire(); }
+
+    Result<void> create(ScheduledWorkflowDefinition definition) override
+    {
+        return reminders_.create({std::move(definition.scope), std::move(definition.id), std::move(definition.conversationId),
+                                  label, label, definition.dueAtUtcMs, 0});
+    }
+
+    Result<QVector<ScheduledWorkflowEntry>> list(const QString& scope) override
+    {
+        using Entries = Result<QVector<ScheduledWorkflowEntry>>;
+        const auto snapshot = reminders_.listCalendar(scope);
+        if (!snapshot.hasValue()) return Entries::failure(snapshot.error());
+        QVector<ScheduledWorkflowEntry> entries;
+        entries.reserve(snapshot.value().size());
+        for (const auto& item : snapshot.value()) {
+            const auto& row = item.entry;
+            const auto& definition = row.definition;
+            if (item.calendar || definition.intervalMs || definition.title != label || definition.prompt != label)
+                return Entries::failure(makeError(ErrorCode::ConfigIo, "Invalid scheduled workflow store entry"));
+            entries.append({{definition.id, definition.scope, definition.conversationId, definition.firstAtUtcMs},
+                            row.pendingAtUtcMs, row.lastAcknowledgedAtUtcMs, row.cancelled});
+        }
+        return Entries::success(std::move(entries));
+    }
+
+    Result<void> cancel(const QString& scope, const QString& id) override
+    {
+        return reminders_.cancel(scope, id);
+    }
+
+    Result<void> acknowledge(const QString& scope, const QString& id, qint64 occurrenceAtUtcMs) override
+    {
+        return reminders_.acknowledge(scope, id, occurrenceAtUtcMs);
+    }
+
+private:
+    static constexpr auto label = "loom-ai-scheduled-workflow";
+    Reminders reminders_;
+};
 } // namespace
 
 plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
@@ -756,6 +804,19 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     }, {}, {ServiceOutput::of<ReminderPort>({reminderKey}), ServiceOutput::of<ReminderCalendarPort>({reminderCalendarKey})});
     auto scheduled = root.inject(reminders, root.config());
     if (!scheduled.hasValue()) return failedTask(scheduled.error());
+    Runtime workflowSchedules([](Context ctx) {
+        const auto directory = QDir(journalDirectory(ctx.config())).filePath(QStringLiteral("workflow-schedules"));
+        auto workflows = std::make_shared<ScheduledWorkflows>(directory);
+        auto lifetime = ctx.effect([workflows](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([workflows] { workflows->retire(); return completedTask(); });
+            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+        }, "workflow schedule lifetime");
+        if (!lifetime.hasValue()) return failedTask(lifetime.error());
+        auto port = ctx.provide<ScheduledWorkflowPort>({scheduledWorkflowKey}, workflows);
+        return port.hasValue() ? lifetime.value().ready() : failedTask(port.error());
+    }, {}, {ServiceOutput::of<ScheduledWorkflowPort>({scheduledWorkflowKey})});
+    auto workflowScheduled = root.inject(workflowSchedules, root.config());
+    if (!workflowScheduled.hasValue()) return failedTask(workflowScheduled.error());
     Runtime connection([service](Context ctx) {
         auto tool = ctx.consume<MaterialToolPort>({materialsKey});
         if (!tool.hasValue()) return failedTask(tool.error());

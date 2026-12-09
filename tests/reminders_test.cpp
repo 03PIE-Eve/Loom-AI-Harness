@@ -1,5 +1,6 @@
 #include "reminders.hpp"
 #include "service.hpp"
+#include <loom_ai/scheduled_workflow.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -35,6 +36,12 @@ template<class T> void failure(const pr::Result<T>& result, Code code)
     CHECK(!result.hasValue() && result.error().code == code);
 }
 ReminderEntry single(ReminderPort& store, const QString& scope)
+{
+    auto data = store.list(scope);
+    CHECK(data.hasValue() && data.value().size() == 1);
+    return data.value().front();
+}
+ScheduledWorkflowEntry singleWorkflow(ScheduledWorkflowPort& store, const QString& scope)
 {
     auto data = store.list(scope);
     CHECK(data.hasValue() && data.value().size() == 1);
@@ -205,9 +212,27 @@ void mountedTimer()
     auto config = QJsonDocument(QJsonObject{{"journalDir", dir.filePath("actions")}, {"reminderDir", stateDir}})
         .toJson(QJsonDocument::Compact).toStdString();
     auto owner = kernel.mount(runtime, config).value();
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    const auto workflows = [&] { return registry.find<ScheduledWorkflowPort>({scheduledWorkflowKey}); };
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
     auto port = registry.find<ReminderPort>({reminderKey}).value();
-    auto definition = def(a, "clock", QDateTime::currentMSecsSinceEpoch() + 100);
+    const auto due = QDateTime::currentMSecsSinceEpoch() + 350;
+    auto definition = def(a, "clock", due);
+    const ScheduledWorkflowDefinition scheduled{"clock", a, "workflow-conversation", due};
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        CHECK(service.create(scheduled).hasValue() && service.create(scheduled).hasValue());
+        auto changed = scheduled;
+        changed.conversationId = "other-conversation";
+        failure(service.create(changed), Code::ConfigConflict);
+        const auto entry = singleWorkflow(service, a);
+        CHECK(entry.definition.id == scheduled.id && entry.definition.scope == a &&
+              entry.definition.conversationId == scheduled.conversationId && entry.definition.dueAtUtcMs == due &&
+              !entry.lastAcknowledgedAtUtcMs && !entry.cancelled);
+        CHECK(service.list(b).value().isEmpty());
+        failure(service.list(""), Code::InvalidArgument);
+        failure(service.cancel(b, scheduled.id), Code::InvalidArgument);
+        failure(service.acknowledge(b, scheduled.id, due), Code::InvalidArgument);
+        failure(service.create({"late", a, "workflow-conversation", QDateTime::currentMSecsSinceEpoch()}), Code::InvalidArgument);
+    }).hasValue());
     CHECK(port.withService([&](ReminderPort& service) { CHECK(service.create(definition).hasValue()); }).hasValue());
     const auto snapshot = QDir(stateDir).filePath("schedules.json");
     // No ReminderPort call advances this occurrence; only the actual Qt timer can publish it.
@@ -215,11 +240,32 @@ void mountedTimer()
         auto entries = QJsonDocument::fromJson(read(snapshot)).object()["entries"].toArray();
         return entries.size() == 1 && entries.first().toObject()["pending"].toString().toLongLong() == definition.firstAtUtcMs;
     });
+    const auto scheduledDir = dir.filePath("actions/workflow-schedules");
+    const auto workflowSnapshot = QDir(scheduledDir).filePath("schedules.json");
+    wait([&] {
+        const auto entries = QJsonDocument::fromJson(read(workflowSnapshot)).object()["entries"].toArray();
+        return entries.size() == 1 && entries.first().toObject()["pending"].toString().toLongLong() == due;
+    });
+    CHECK(read(QDir(stateDir).filePath("store.version")) == "1\n");
+    CHECK(read(QDir(scheduledDir).filePath("store.version")) == "workflow-schedules/1\n");
+    CHECK(!read(snapshot).contains("workflow-conversation") && !read(workflowSnapshot).contains(definition.prompt.toUtf8()));
     auto stopped = owner.stop();
     wait([&] { return stopped.isReady(); });
-    CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue());
+    CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue() && !workflows().hasValue());
     auto reload = kernel.mount(runtime, config).value();
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        CHECK(singleWorkflow(service, a).pendingAtUtcMs == due);
+        failure(service.acknowledge(a, scheduled.id, due + 1), Code::ConfigConflict);
+        CHECK(service.create(scheduled).hasValue() && service.acknowledge(a, scheduled.id, due).hasValue() &&
+              service.acknowledge(a, scheduled.id, due).hasValue());
+        auto delivered = singleWorkflow(service, a);
+        CHECK(delivered.lastAcknowledgedAtUtcMs == due && !delivered.pendingAtUtcMs && !delivered.cancelled);
+        const ScheduledWorkflowDefinition future{scheduled.id, b, "scope-b", QDateTime::currentMSecsSinceEpoch() + minute};
+        CHECK(service.create(future).hasValue() && service.cancel(b, future.id).hasValue() && service.cancel(b, future.id).hasValue());
+        failure(service.acknowledge(b, future.id, future.dueAtUtcMs), Code::ConfigConflict);
+        CHECK(singleWorkflow(service, b).cancelled && !singleWorkflow(service, b).pendingAtUtcMs);
+    }).hasValue());
     CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
         CHECK(single(service, a).pendingAtUtcMs == definition.firstAtUtcMs);
         CHECK(service.acknowledge(a, "clock", definition.firstAtUtcMs).hasValue());
@@ -239,6 +285,41 @@ void mountedTimer()
     wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue(); });
     CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
         failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(registry.find<HarnessPort>({harnessKey}).hasValue() && workflows().hasValue());
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        CHECK(singleWorkflow(service, a).lastAcknowledgedAtUtcMs == due && singleWorkflow(service, b).cancelled);
+    }).hasValue());
+    auto damagedStop = damaged.stop();
+    wait([&] { return damagedStop.isReady(); });
+    CHECK(damagedStop.tryResult()->value().quiescent);
+
+    const auto aliasConfig = QJsonDocument(QJsonObject{{"journalDir", actionDir}, {"reminderDir", scheduledDir}})
+        .toJson(QJsonDocument::Compact).toStdString();
+    auto alias = kernel.mount(runtime, aliasConfig).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
+    CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
+        failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        CHECK(singleWorkflow(service, a).lastAcknowledgedAtUtcMs == due);
+    }).hasValue());
+    auto aliasStop = alias.stop();
+    wait([&] { return aliasStop.isReady(); });
+    CHECK(aliasStop.tryResult()->value().quiescent);
+
+    const auto invalidActionDir = dir.filePath("invalid-workflow");
+    CHECK(QDir().mkpath(invalidActionDir));
+    write(QDir(invalidActionDir).filePath("workflow-schedules"), QByteArrayLiteral("not a directory"));
+    const auto invalidWorkflowConfig = QJsonDocument(QJsonObject{{"journalDir", invalidActionDir}})
+        .toJson(QJsonDocument::Compact).toStdString();
+    auto invalidWorkflow = kernel.mount(runtime, invalidWorkflowConfig).value();
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue(); });
+    CHECK(workflows().value().withService([&](ScheduledWorkflowPort& service) {
+        failure(service.list(a), Code::ConfigIo);
+    }).hasValue());
+    CHECK(registry.find<ReminderPort>({reminderKey}).value().withService([&](ReminderPort& service) {
+        CHECK(service.list(a).hasValue());
     }).hasValue());
     CHECK(registry.find<HarnessPort>({harnessKey}).hasValue());
     auto closed = kernel.close();
