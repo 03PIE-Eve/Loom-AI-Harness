@@ -1,6 +1,6 @@
 #include "action_journal.hpp"
 #include "service.hpp"
-#include <loom_ai/workspace_search_tool.hpp>
+#include <loom_ai/workspace_query_tool.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -49,7 +49,9 @@ QJsonObject readReceipt(const QDir& journal, const QString& run)
     QFile file(receiptPath(journal, run));
     check(file.open(QIODevice::ReadOnly), "Cannot open workspace search receipt");
     const auto bytes = file.readAll();
-    check(!bytes.contains("private-root") && !bytes.contains("needle") && !bytes.contains("report.txt"),
+    check(!bytes.contains("private-root") && !bytes.contains("needle") && !bytes.contains("report.txt") &&
+          !bytes.contains("pattern-secret") && !bytes.contains("include-secret") && !bytes.contains("file-secret") &&
+          !bytes.contains("excerpt-secret"),
           "Search receipt saved a private path, query or match");
     return QJsonDocument::fromJson(bytes).object();
 }
@@ -129,6 +131,98 @@ public:
 
     int calls = 0;
     bool outside = false, hold = false, longExcerpts = true;
+    std::optional<Promise<void>> held;
+    CancellationToken heldStop;
+};
+
+class QueryAuthorization final : public WorkspaceQueryAuthorizationPort {
+public:
+    explicit QueryAuthorization(QDir dir) : journal(std::move(dir)),
+        scope{"workspace", {journal.filePath("private-root"), "stable-identity"}, "selected"} {}
+
+    Result<WorkspaceSearchTicket> prepare(const WorkspaceQueryAction& action) override
+    {
+        if (action.wireCallId != "model-pattern")
+            return Result<WorkspaceSearchTicket>::failure(makeError(ErrorCode::InvalidArgument, "Unknown pattern action"));
+        return Result<WorkspaceSearchTicket>::success({action.runId, workspaceSearchScopeDigest(scope)});
+    }
+
+    Result<WorkspaceSearchScope> checkout(const WorkspaceQueryAction& action, const QString& ticket) override
+    {
+        ++checkouts;
+        const auto record = readReceipt(journal, action.runId);
+        check(record.value("status") == "dispatching" && record.value("harnessApproved") == true &&
+              record.value("ownerCheckout") == false, "Pattern checkout preceded durable approval");
+        if (ticket != approvedRun || ticket != action.runId)
+            return Result<WorkspaceSearchScope>::failure(makeError(ErrorCode::InvalidArgument, "Owner did not grant the pattern"));
+        auto approved = scope;
+        if (changedDirectory) approved.relativeDirectory = "sibling";
+        return Result<WorkspaceSearchScope>::success(approved);
+    }
+
+    Result<void> complete(const WorkspaceQueryReceipt& receipt, const QString& ticket, const WorkspaceQueryResult& output) override
+    {
+        const auto& action = receipt.action;
+        const auto name = workspaceQueryToolName(action.query.kind);
+        const auto query = QJsonDocument(QJsonArray{name, action.query.pattern, action.query.include}).toJson(QJsonDocument::Compact);
+        const auto record = readReceipt(journal, action.runId);
+        const auto digest = [](const QByteArray& bytes) { return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex(); };
+        const auto body = workspaceQueryToolBody(action.query.kind, output);
+        check(ticket == approvedRun && record.value("status") == "completed" && record.value("ownerCheckout") == true &&
+              record.value("wireCallId") == action.wireCallId && record.value("action") == action.actionId &&
+              record.value("generation") == action.generation && record.value("name") == name &&
+              record.value("querySha256").toString().toLatin1() == digest(query) &&
+              record.value("scopeSha256").toString().toLatin1() == workspaceSearchScopeDigest(scope) &&
+              receipt.scopeSha256 == workspaceSearchScopeDigest(scope) && receipt.resultSha256 == digest(body) &&
+              record.value("resultSha256").toString().toLatin1() == receipt.resultSha256,
+              "Pattern owner did not get a durable receipt for the exact projected result");
+        const auto hitCount = action.query.kind == WorkspaceQueryKind::Glob ? output.paths.size() : output.matches.size();
+        check(hitCount > 0 && hitCount <= maxWorkspaceToolMatches && output.truncated &&
+              body.size() <= maxWorkspaceToolResultBytes, "Pattern budget was exceeded");
+        readyBody = body;
+        ++completed;
+        return Result<void>::success();
+    }
+
+    void discard(const WorkspaceQueryAction&, const QString&) override { ++discarded; }
+
+    QDir journal;
+    WorkspaceSearchScope scope;
+    QString approvedRun;
+    QByteArray readyBody;
+    bool changedDirectory = false;
+    int checkouts = 0, completed = 0, discarded = 0;
+};
+
+class QueryFiles final : public WorkspaceQueryPort {
+public:
+    plugin_runtime::Task<void> query(WorkspaceRoot root, QString directory, WorkspaceQuerySpec query, CancellationToken stop,
+                                     std::shared_ptr<WorkspaceQueryResult> output) override
+    {
+        ++calls;
+        check(root.path.endsWith("private-root") && root.identity == "stable-identity" && directory == "selected" &&
+              query.pattern == "pattern-secret*", "Files received the wrong pattern or scope");
+        const auto path = QStringLiteral("selected/file-secret-%1.txt");
+        const auto excerpt = QStringLiteral("excerpt-secret") + QString(220, QChar(0x6c34));
+        for (int index = 0; index < 30; ++index) {
+            if (query.kind == WorkspaceQueryKind::Glob) {
+                check(query.include.isEmpty(), "Glob received a Regex include");
+                output->paths.append({path.arg(index), 1735689600123LL + index});
+            } else {
+                check(query.include == "include-secret*.txt", "Regex lost its include");
+                output->matches.append({{path.arg(index), index + 1, excerpt, QByteArray(64, 'a')}, 2, 3});
+            }
+        }
+        if (outside) output->paths.push_back({"selected-more/file-secret", 0});
+        if (mixed) output->matches.push_back({{path.arg(30), 31, excerpt, QByteArray(64, 'a')}, 0, 0});
+        if (!hold) return completedTask();
+        held.emplace();
+        heldStop = stop;
+        return held->task();
+    }
+
+    bool outside = false, mixed = false, hold = false;
+    int calls = 0;
     std::optional<Promise<void>> held;
     CancellationToken heldStop;
 };
@@ -264,6 +358,123 @@ void exercise()
     action.actionId = "new-local-action";
     action.generation = description().generation;
     check(!result(submit())->hasValue() && files->calls == 5, "Completed Run dispatched a new search after restart");
+
+    const auto query = [&] { return kernel.services().find<WorkspaceQueryToolPort>({workspaceQueryToolKey}); };
+    check(!query().hasValue(), "Literal providers exposed typed patterns");
+    auto queryFiles = std::make_shared<QueryFiles>();
+    Runtime queryFilesRuntime([queryFiles](Context ctx) {
+        auto output = ctx.provide<WorkspaceQueryPort>({workspaceQueryKey}, queryFiles);
+        return output.hasValue() ? completedTask() : failedTask(output.error());
+    }, {}, {ServiceOutput::of<WorkspaceQueryPort>({workspaceQueryKey})});
+    checked(kernel.registerRuntime("query.files", queryFilesRuntime));
+    auto queryFilesBinding = checked(kernel.mount(queryFilesRuntime));
+    check(!query().hasValue(), "Files alone exposed model queries");
+
+    auto querySource = std::make_shared<QueryAuthorization>(QDir(journal.path()));
+    Runtime querySourceRuntime([querySource](Context ctx) {
+        auto output = ctx.provide<WorkspaceQueryAuthorizationPort>({workspaceQueryAuthorizationKey}, querySource);
+        return output.hasValue() ? completedTask() : failedTask(output.error());
+    }, {}, {ServiceOutput::of<WorkspaceQueryAuthorizationPort>({workspaceQueryAuthorizationKey})});
+    checked(kernel.registerRuntime("query.owner", querySourceRuntime));
+    checked(kernel.mount(querySourceRuntime));
+    waitFor([&] { return query().hasValue(); });
+    auto queryPort = checked(query());
+    const auto queryCatalog = [&] {
+        QVector<ToolDescription> catalog;
+        check(queryPort.withService([&](WorkspaceQueryToolPort& h) { catalog = h.tools(); }).hasValue(), "Patterns unavailable");
+        check(catalog.size() == 2 && catalog[0].name == workspaceGlobToolName && catalog[1].name == workspaceRegexToolName &&
+              !catalog[0].generation.isEmpty() && catalog[0].generation == catalog[1].generation, "Wrong workspace pattern catalog");
+        return catalog;
+    };
+    WorkspaceQueryAction pattern{"granted", "pattern-local", "model-pattern", queryCatalog()[0].generation,
+                                 {WorkspaceQueryKind::Glob, "pattern-secret*", {}}};
+    const auto submitQuery = [&](CancellationToken cancel = {}) {
+        *reply = {};
+        return queryPort.invoke([&](WorkspaceQueryToolPort& h) {
+            return h.execute(pattern, cancel, [&](const PublicUpdate& update) { updates.append(update); }, reply);
+        });
+    };
+    const auto answerQuery = [&](bool allow) {
+        bool accepted = false;
+        check(queryPort.withService([&](WorkspaceQueryToolPort& h) { accepted = h.answer(pattern.runId, pattern.actionId, allow); })
+              .hasValue(), "Pattern approval unavailable");
+        return accepted;
+    };
+    check(!result(submitQuery())->hasValue() && queryFiles->calls == 0, "Literal receipt did not reserve the pattern");
+    pattern.runId = "forged-pattern";
+    pattern.wireCallId = "forged";
+    check(!result(submitQuery())->hasValue() && queryFiles->calls == 0, "Forged pattern reached Files");
+    pattern.wireCallId = "model-pattern";
+    pattern.runId = "granted-glob";
+    querySource->approvedRun = pattern.runId;
+    auto glob = submitQuery();
+    check(!glob.isReady() && queryFiles->calls == 0 && querySource->checkouts == 0 &&
+          readReceipt(querySource->journal, pattern.runId).value("status") == "awaiting", "Pattern dispatched before approval");
+    action.runId = pattern.runId;
+    check(!result(submit())->hasValue(), "Pending Glob allowed a simultaneous literal search");
+    check(answerQuery(true) && result(glob)->hasValue() && reply->text.toUtf8() == querySource->readyBody &&
+          reply->references.isEmpty(), "Glob did not deliver its authorized result");
+    const auto paths = QJsonDocument::fromJson(reply->text.toUtf8()).object().value("paths").toArray();
+    check(paths.size() == maxWorkspaceToolMatches && paths[0].toObject().value("modified_utc_ms").toDouble() == 1735689600123.0,
+          "Glob projection lost path limit or modification time");
+
+    pattern.query.kind = WorkspaceQueryKind::Regex;
+    pattern.query.include = "include-secret*.txt";
+    check(!result(submitQuery())->hasValue() && queryFiles->calls == 1, "Completed Glob allowed the same Run to query by Regex");
+    pattern.runId = "granted-regex";
+    querySource->approvedRun = pattern.runId;
+    auto regex = submitQuery();
+    check(answerQuery(true) && result(regex)->hasValue() && reply->text.toUtf8() == querySource->readyBody, "Regex did not deliver");
+    const auto matches = QJsonDocument::fromJson(reply->text.toUtf8()).object().value("matches").toArray();
+    check(matches.size() < maxWorkspaceToolMatches && matches.at(0).toObject().value("column").toInt() == 2 &&
+          matches.at(0).toObject().value("length").toInt() == 3 && querySource->completed == 2,
+          "Regex projection lost its byte budget or match span");
+
+    pattern.runId = "denied-pattern";
+    auto deniedPattern = submitQuery();
+    check(answerQuery(false) && !result(deniedPattern)->hasValue() && querySource->checkouts == 2 && queryFiles->calls == 2,
+          "Denied pattern contacted its owner or Files");
+    pattern.runId = "changed-directory";
+    querySource->approvedRun = pattern.runId;
+    querySource->changedDirectory = true;
+    auto changedDirectory = submitQuery();
+    check(!answerQuery(true) && !result(changedDirectory)->hasValue() && queryFiles->calls == 2,
+          "Changed directory reached Files");
+    querySource->changedDirectory = false;
+
+    pattern.query = {WorkspaceQueryKind::Glob, "pattern-secret*", {}};
+    pattern.runId = "mixed-query-result";
+    querySource->approvedRun = pattern.runId;
+    queryFiles->mixed = true;
+    auto mixed = submitQuery();
+    check(answerQuery(true) && !result(mixed)->hasValue() && reply->text.isEmpty(), "Glob emitted a mixed native result");
+    queryFiles->mixed = false;
+    pattern.runId = "out-of-scope-query";
+    querySource->approvedRun = pattern.runId;
+    queryFiles->outside = true;
+    auto outsideQuery = submitQuery();
+    check(answerQuery(true) && !result(outsideQuery)->hasValue() && reply->text.isEmpty() && querySource->completed == 2,
+          "Glob ignored an out-of-scope path beyond the output budget");
+    queryFiles->outside = false;
+
+    pattern.runId = "retiring-pattern";
+    querySource->approvedRun = pattern.runId;
+    queryFiles->hold = true;
+    auto pendingPattern = submitQuery();
+    check(answerQuery(true) && !pendingPattern.isReady() && queryFiles->held, "Pattern fixture did not hold Files");
+    auto removedQuery = queryFilesBinding.stop();
+    waitFor([&] { return queryFiles->heldStop.isCancellationRequested(); });
+    check(!pendingPattern.isReady(), "Pattern settled before its Files invocation drained");
+    queryFiles->held->resolve();
+    check(!result(pendingPattern)->hasValue() && checked(*result(removedQuery)).quiescent && !query().hasValue() &&
+          search().hasValue() && readReceipt(querySource->journal, pattern.runId).value("status") == "cancelled",
+          "Pattern retirement left its query active or removed literal search");
+    queryFilesBinding = checked(kernel.mount(queryFilesRuntime));
+    waitFor([&] { return query().hasValue(); });
+    queryPort = checked(query());
+    pattern.runId = "stale-pattern";
+    check(!result(submitQuery())->hasValue() && queryFiles->calls == 5, "Replacement accepted a retired pattern catalog");
+    check(queryCatalog()[0].generation != pattern.generation, "Pattern binding kept the same generation after replacement");
     check(checked(*result(kernel.close())).quiescent, "Harness kernel did not close");
 }
 }

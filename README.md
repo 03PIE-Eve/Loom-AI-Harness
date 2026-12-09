@@ -24,6 +24,8 @@ Version 0.5.0 publishes `loom.ai.harness.workspace-search` when the workspace se
 
 The Harness verifies that the provider's matches belong to the approved directory and share the requested literal query. It returns up to 20 matches within 4 KiB of encoded results. The model gets relative file names, line numbers and excerpts. The LLM gets the same matches with file digests for verified navigation. The journal stores the search status and digests for the scope and result. File contents, queries and paths stay in the authorized operation. Search cancellation waits for the Files operation to settle.
 
+Version 0.6.0 adds `loom.ai.harness.workspace-query` when Files and the LLM publish the typed query ports. Glob returns relative file paths and UTC modification times. Regex returns excerpts and zero-based UTF-16 columns and lengths. Both use the same approval and output limits as literal search. A Run can record one action across all three tools. The typed receipt adds a digest of the tool name, pattern and include filter.
+
 ## Conversation reminders
 
 Version 0.3.0 publishes `loom.ai.harness.reminders` from an independent child runtime. A client supplies its history scope, conversation ID, caller-generated reminder ID, title, prompt, first UTC timestamp in milliseconds and interval. Scheduled dates and relative delays both use that timestamp. Zero interval means once. Repeated reminders use a fixed interval of at least 60 seconds. The caller's history scope must be 64 lowercase hexadecimal characters. Reminder IDs may use up to 128 ASCII letters, digits, underscores and hyphens. The conversation ID, title and prompt support up to 256, 160 and 4096 UTF-16 units respectively.
@@ -40,7 +42,7 @@ Version 0.4.0 adds `loom.ai.harness.reminder-calendar`. Create daily reminders w
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.15 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.17 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

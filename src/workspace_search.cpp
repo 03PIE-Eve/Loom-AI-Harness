@@ -1,4 +1,5 @@
 #include "workspace_search.hpp"
+#include <QCryptographicHash>
 #include <QDir>
 #include <algorithm>
 #include <stdexcept>
@@ -33,15 +34,58 @@ bool relativePath(const QString& path)
         return part.isEmpty() || part == "." || part == "..";
     });
 }
+
+template<typename Action>
+bool validActionIds(const Action& action)
+{
+    return identifier(action.runId) && identifier(action.actionId) &&
+           identifier(action.wireCallId) && identifier(action.generation);
+}
+
+bool scopedPath(const QString& path, const QString& prefix)
+{
+    return path.startsWith(prefix) && relativePath(path);
+}
+
+bool validMatch(const WorkspaceMatch& hit, const QString& prefix)
+{
+    return scopedPath(hit.relativeFile, prefix) && hit.line >= 1 && hit.line <= 32 * 1024 * 1024 &&
+           hit.excerpt.size() <= 240 && !hit.excerpt.contains(QChar::Null) && validDigest(hit.sha256);
+}
+
+template<typename Hit, typename Serialize>
+void appendBounded(QVector<Hit>& hits, const Hit& hit, bool& truncated, Serialize&& body)
+{
+    if (hits.size() >= maxWorkspaceToolMatches) {
+        truncated = true;
+        return;
+    }
+    hits.append(hit);
+    if (body().size() > maxWorkspaceToolResultBytes) {
+        hits.removeLast();
+        truncated = true;
+    }
+}
 }
 
 bool validDirectory(const QString& directory) { return directory.isEmpty() || relativePath(directory); }
 
 bool validAction(const WorkspaceSearchAction& action)
 {
-    return identifier(action.runId) && identifier(action.actionId) && identifier(action.wireCallId) &&
-           identifier(action.generation) && !action.query.trimmed().isEmpty() && action.query.size() <= 160 &&
+    return validActionIds(action) && !action.query.trimmed().isEmpty() && action.query.size() <= 160 &&
            singleLine(action.query);
+}
+
+bool validAction(const WorkspaceQueryAction& action)
+{
+    return validActionIds(action) && validWorkspaceQuerySpec(action.query);
+}
+
+QByteArray queryDigest(const WorkspaceQuerySpec& query)
+{
+    const auto bytes = QJsonDocument(QJsonArray{workspaceQueryToolName(query.kind), query.pattern, query.include})
+        .toJson(QJsonDocument::Compact);
+    return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
 }
 
 WorkspaceMatches project(const WorkspaceMatches& input, const QString& directory, const QString& query)
@@ -53,19 +97,38 @@ WorkspaceMatches project(const WorkspaceMatches& input, const QString& directory
     result.truncated = input.truncated;
     const auto prefix = directory.isEmpty() ? QString{} : directory + '/';
     for (const auto& hit : input.matches) {
-        if (!relativePath(hit.relativeFile) || !hit.relativeFile.startsWith(prefix) || hit.line < 1 ||
-            hit.line > 32 * 1024 * 1024 || hit.excerpt.size() > 240 || hit.excerpt.contains(QChar::Null) ||
-            !hit.excerpt.contains(query, Qt::CaseInsensitive) || !validDigest(hit.sha256))
+        if (!validMatch(hit, prefix) || !hit.excerpt.contains(query, Qt::CaseInsensitive))
             throw std::invalid_argument("Invalid or out-of-scope workspace match");
-        if (result.matches.size() >= maxWorkspaceToolMatches) {
-            result.truncated = true;
-            continue;
-        }
-        result.matches.append(hit);
-        if (workspaceSearchToolBody(result).size() > maxWorkspaceToolResultBytes) {
-            result.matches.removeLast();
-            result.truncated = true;
-        }
+        appendBounded(result.matches, hit, result.truncated, [&] { return workspaceSearchToolBody(result); });
+    }
+    return result;
+}
+
+WorkspaceQueryResult project(const WorkspaceQueryResult& input, const QString& directory, const WorkspaceQuerySpec& query)
+{
+    const bool glob = query.kind == WorkspaceQueryKind::Glob;
+    if (input.skippedFiles < 0 || input.skippedFiles > 5000 ||
+        (glob ? !input.matches.isEmpty() || input.paths.size() > maxWorkspaceQueryMatches
+              : !input.paths.isEmpty() || input.matches.size() > maxWorkspaceQueryMatches))
+        throw std::invalid_argument("Unexpected workspace query result shape or limits");
+
+    WorkspaceQueryResult result;
+    result.skippedFiles = input.skippedFiles;
+    result.truncated = input.truncated;
+    const auto prefix = directory.isEmpty() ? QString{} : directory + '/';
+    const auto body = [&] { return workspaceQueryToolBody(query.kind, result); };
+    constexpr qint64 maxExactJsonInteger = 9007199254740991LL;
+    for (const auto& hit : input.paths) {
+        if (!scopedPath(hit.relativeFile, prefix) || hit.modifiedUtcMilliseconds < -maxExactJsonInteger ||
+            hit.modifiedUtcMilliseconds > maxExactJsonInteger)
+            throw std::invalid_argument("Invalid or out-of-scope workspace path");
+        appendBounded(result.paths, hit, result.truncated, body);
+    }
+    for (const auto& hit : input.matches) {
+        if (!validMatch(hit.match, prefix) || hit.column < 0 || hit.length < 0 ||
+            qint64(hit.column) + hit.length > 32 * 1024 * 1024)
+            throw std::invalid_argument("Invalid or out-of-scope workspace regex match");
+        appendBounded(result.matches, hit, result.truncated, body);
     }
     return result;
 }
