@@ -801,8 +801,11 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         auto port = ctx.provide<ReminderPort>({reminderKey}, reminders);
         if (!port.hasValue()) return failedTask(port.error());
         auto calendar = ctx.provide<ReminderCalendarPort>({reminderCalendarKey}, reminders);
-        return calendar.hasValue() ? lifetime.value().ready() : failedTask(calendar.error());
-    }, {}, {ServiceOutput::of<ReminderPort>({reminderKey}), ServiceOutput::of<ReminderCalendarPort>({reminderCalendarKey})});
+        if (!calendar.hasValue()) return failedTask(calendar.error());
+        auto management = ctx.provide<ReminderManagementPort>({reminderManagementKey}, reminders);
+        return management.hasValue() ? lifetime.value().ready() : failedTask(management.error());
+    }, {}, {ServiceOutput::of<ReminderPort>({reminderKey}), ServiceOutput::of<ReminderCalendarPort>({reminderCalendarKey}),
+            ServiceOutput::of<ReminderManagementPort>({reminderManagementKey})});
     auto scheduled = root.inject(reminders, root.config());
     if (!scheduled.hasValue()) return failedTask(scheduled.error());
     Runtime workflowSchedules([](Context ctx) {

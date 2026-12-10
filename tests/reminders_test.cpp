@@ -42,6 +42,12 @@ ReminderEntry single(ReminderPort& store, const QString& scope)
     CHECK(data.hasValue() && data.value().size() == 1);
     return data.value().front();
 }
+ReminderCalendarEntry singleCalendar(ReminderCalendarPort& store, const QString& scope)
+{
+    auto data = store.listCalendar(scope);
+    CHECK(data.hasValue() && data.value().size() == 1);
+    return data.value().front();
+}
 ScheduledWorkflowEntry singleWorkflow(ScheduledWorkflowPort& store, const QString& scope)
 {
     auto data = store.list(scope);
@@ -144,6 +150,111 @@ void capacity()
     CHECK(rows.size() == 128 && rows.front().definition.id == "1" && rows.back().definition.id == "new");
 }
 
+void management()
+{
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    qint64 now = start;
+    const auto clock = [&] { return now; };
+    const auto fileName = dir.filePath("schedules.json");
+    auto definition = def(a, "same-id", now + 3 * minute, minute);
+    auto other = def(b, definition.id, now + 4 * minute);
+    other.conversationId = "other-conversation";
+    const ReminderEdit edited{"新标题", "新正文", {}};
+    ReminderCalendarEntry beforeCancel;
+    {
+        Reminders store(dir.path(), clock);
+        CHECK(store.create(definition).hasValue() && store.create(other).hasValue());
+        const auto original = singleCalendar(store, a);
+        auto foreign = original;
+        foreign.entry.definition.conversationId = other.conversationId;
+        failure(store.update(foreign, edited), Code::ConfigConflict);
+        failure(store.cancel(foreign), Code::ConfigConflict);
+        CHECK(singleCalendar(store, b).entry.definition.title == other.title);
+
+        const auto pristine = read(fileName);
+        auto unsafe = edited;
+        unsafe.timing = ReminderTiming{now - 1, 0, {}};
+        failure(store.update(original, unsafe), Code::InvalidArgument);
+        unsafe.timing = ReminderTiming{now + minute, minute - 1, {}};
+        failure(store.update(original, unsafe), Code::InvalidArgument);
+        CHECK(read(fileName) == pristine);
+        failure(store.update(original, {"", "still text", {}}), Code::InvalidArgument);
+
+        HANDLE pin = CreateFileW(reinterpret_cast<LPCWSTR>(fileName.utf16()), GENERIC_READ, FILE_SHARE_READ,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(pin != INVALID_HANDLE_VALUE);
+        const auto blocked = store.update(original, edited);
+        CloseHandle(pin);
+        failure(blocked, Code::ConfigIo);
+        CHECK(read(fileName) == pristine);
+
+        CHECK(store.update(original, edited).hasValue());
+        const auto saved = singleCalendar(store, a);
+        CHECK(saved.entry.definition.title == edited.title && saved.entry.definition.prompt == edited.prompt);
+        CHECK(saved.entry.nextAtUtcMs == definition.firstAtUtcMs &&
+              saved.entry.definition.intervalMs == definition.intervalMs && !saved.calendar);
+        failure(store.update(original, edited), Code::ConfigConflict);
+        failure(store.cancel(original), Code::ConfigConflict);
+        const auto afterEdit = read(fileName);
+        CHECK(store.update(saved, edited).hasValue());
+        CHECK(read(fileName) == afterEdit);
+
+        now = definition.firstAtUtcMs;
+        failure(store.cancel(saved), Code::ConfigConflict);
+        const auto pending = singleCalendar(store, a);
+        CHECK(pending.entry.pendingAtUtcMs == now && pending.entry.nextAtUtcMs == now + minute);
+        auto nonPendingEdit = edited;
+        nonPendingEdit.timing = ReminderTiming{now + minute, 0, {}};
+        failure(store.update(pending, nonPendingEdit), Code::ConfigConflict);
+        CHECK(store.update(pending, {"等待接收", "更新后的回复", {}}).hasValue());
+        const auto editedPending = singleCalendar(store, a);
+        CHECK(editedPending.entry.pendingAtUtcMs == pending.entry.pendingAtUtcMs &&
+              editedPending.entry.nextAtUtcMs == pending.entry.nextAtUtcMs);
+        CHECK(store.acknowledge(a, definition.id, now).hasValue());
+        const auto acknowledged = singleCalendar(store, a);
+        CHECK(acknowledged.entry.lastAcknowledgedAtUtcMs == definition.firstAtUtcMs);
+
+        now = start;
+        auto replace = edited;
+        replace.timing = ReminderTiming{definition.firstAtUtcMs, 0, {}};
+        failure(store.update(acknowledged, replace), Code::InvalidArgument);
+        replace.timing = ReminderTiming{0, 0, ReminderCalendarRule{ReminderCalendarKind::Daily, "UTC", 9, 15, 0, {}}};
+        CHECK(store.update(acknowledged, replace).hasValue());
+        beforeCancel = singleCalendar(store, a);
+        CHECK(beforeCancel.entry.definition.id == definition.id &&
+              beforeCancel.entry.definition.conversationId == definition.conversationId);
+        CHECK(beforeCancel.calendar && beforeCancel.calendar->kind == ReminderCalendarKind::Daily &&
+              beforeCancel.calendar->timeZone == "UTC" && beforeCancel.entry.nextAtUtcMs > definition.firstAtUtcMs);
+        CHECK(!beforeCancel.entry.pendingAtUtcMs && !beforeCancel.entry.lastAcknowledgedAtUtcMs &&
+              !beforeCancel.entry.definition.intervalMs);
+        failure(store.acknowledge(a, definition.id, definition.firstAtUtcMs), Code::ConfigConflict);
+        CHECK(QJsonDocument::fromJson(read(fileName)).object()["format"] == 2);
+    }
+    {
+        Reminders reopened(dir.path(), clock);
+        auto staleRule = beforeCancel;
+        staleRule.calendar->hour = 8;
+        failure(reopened.update(staleRule, edited), Code::ConfigConflict);
+        failure(reopened.cancel(staleRule), Code::ConfigConflict);
+        CHECK(reopened.cancel(beforeCancel).hasValue());
+        const auto cancelled = singleCalendar(reopened, a);
+        CHECK(cancelled.entry.cancelled && cancelled.calendar && !cancelled.entry.nextAtUtcMs);
+        CHECK(reopened.cancel(cancelled).hasValue());
+        failure(reopened.update(cancelled, edited), Code::ConfigConflict);
+        CHECK(!singleCalendar(reopened, b).entry.cancelled);
+        reopened.retire();
+        failure(reopened.update(cancelled, edited), Code::ServiceRetiring);
+    }
+
+    Reminders workflows(dir.filePath("workflow"), clock, Reminders::StoreKind::WorkflowSchedules);
+    CHECK(workflows.create(definition).hasValue());
+    const auto scheduled = singleCalendar(workflows, a);
+    failure(workflows.update(scheduled, edited), Code::InvalidArgument);
+    failure(workflows.cancel(scheduled), Code::InvalidArgument);
+    CHECK(!singleCalendar(workflows, a).entry.cancelled);
+}
+
 void recovery()
 {
     QTemporaryDir dir;
@@ -215,7 +326,9 @@ void mountedTimer()
     auto owner = kernel.mount(runtime, config).value();
     const auto workflows = [&] { return registry.find<ScheduledWorkflowPort>({scheduledWorkflowKey}); };
     const auto recurring = [&] { return registry.find<ScheduledWorkflowCalendarPort>({scheduledWorkflowCalendarKey}); };
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue() && recurring().hasValue(); });
+    const auto manager = [&] { return registry.find<ReminderManagementPort>({reminderManagementKey}); };
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && manager().hasValue() &&
+                      workflows().hasValue() && recurring().hasValue(); });
     const RecurringWorkflowDefinition series{"clock", a, "recurring-conversation",
         {ReminderCalendarKind::Daily, "UTC", 9, 15, 0, {}}};
     CHECK(recurring().value().withService([&](ScheduledWorkflowCalendarPort& service) {
@@ -266,9 +379,10 @@ void mountedTimer()
     auto stopped = owner.stop();
     wait([&] { return stopped.isReady(); });
     CHECK(stopped.tryResult()->value().quiescent && !registry.find<ReminderPort>({reminderKey}).hasValue() &&
-          !workflows().hasValue() && !recurring().hasValue());
+          !manager().hasValue() && !workflows().hasValue() && !recurring().hasValue());
     auto reload = kernel.mount(runtime, config).value();
-    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && workflows().hasValue() && recurring().hasValue(); });
+    wait([&] { return registry.find<ReminderPort>({reminderKey}).hasValue() && manager().hasValue() &&
+                      workflows().hasValue() && recurring().hasValue(); });
     CHECK(recurring().value().withService([&](ScheduledWorkflowCalendarPort& service) {
         const auto entries = service.list(a);
         CHECK(entries.hasValue() && entries.value().size() == 1 && entries.value().front().definition.conversationId == series.conversationId);
@@ -371,7 +485,7 @@ void mountedTimer()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { timing(); capacity(); recovery(); mountedTimer(); }
+    try { timing(); capacity(); management(); recovery(); mountedTimer(); }
     catch (const std::exception& e) { qCritical() << e.what(); return 1; }
     return 0;
 }

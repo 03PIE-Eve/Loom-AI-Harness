@@ -60,6 +60,11 @@ bool valid(const ReminderDefinition& d)
     return validMetadata(d) && d.firstAtUtcMs > 0 && d.firstAtUtcMs <= maxTime && d.intervalMs <= maxTime &&
         (d.intervalMs == 0 || d.intervalMs >= minimumReminderIntervalMs);
 }
+bool validDraft(const ReminderDefinition& definition, bool calendar)
+{
+    return calendar ? validMetadata(definition) && !definition.firstAtUtcMs && !definition.intervalMs
+                    : valid(definition);
+}
 bool same(const ReminderDefinition& a, const ReminderDefinition& b)
 {
     return a.scope == b.scope && a.id == b.id && a.conversationId == b.conversationId && a.title == b.title &&
@@ -189,6 +194,46 @@ int position(const Records& rows, const QString& scope, const QString& id)
     return -1;
 }
 
+int expectedPosition(const Records& rows, const ReminderCalendarEntry& expected)
+{
+    const auto& view = expected.entry;
+    const auto& definition = view.definition;
+    const auto index = position(rows, definition.scope, definition.id);
+    if (index < 0) fail(pr::ErrorCode::InvalidArgument, "Unknown reminder in this history scope");
+    const auto& current = rows.at(index);
+    const auto& entry = current.entry;
+    if (!same(entry.definition, definition) || entry.nextAtUtcMs != view.nextAtUtcMs ||
+        entry.pendingAtUtcMs != view.pendingAtUtcMs || entry.lastAcknowledgedAtUtcMs != view.lastAcknowledgedAtUtcMs ||
+        entry.cancelled != view.cancelled || bool(current.calendar) != expected.calendar.has_value() ||
+        (current.calendar && !same(current.calendar->rule(), *expected.calendar))) {
+        fail(pr::ErrorCode::ConfigConflict, "Reminder changed since it was selected");
+    }
+    return index;
+}
+
+bool cancelRecord(Records& rows, int index, qint64 now)
+{
+    if (rows.at(index).entry.cancelled) return false;
+    auto row = rows.takeAt(index);
+    row.entry.cancelled = true;
+    row.entry.nextAtUtcMs = row.entry.pendingAtUtcMs = 0;
+    row.finished = now;
+    rows.append(std::move(row));
+    return true;
+}
+
+std::shared_ptr<const ReminderCalendar> resolveTiming(ReminderDefinition& definition,
+                                                       std::optional<ReminderCalendarRule> rule, qint64 after)
+{
+    std::shared_ptr<const ReminderCalendar> calendar;
+    if (rule) {
+        calendar = std::make_shared<ReminderCalendar>(std::move(*rule));
+        definition.firstAtUtcMs = calendar->next(after);
+    }
+    if (definition.firstAtUtcMs <= after) fail(pr::ErrorCode::InvalidArgument, "Reminder must start in the future");
+    return calendar;
+}
+
 bool advance(Records& rows, qint64 now)
 {
     bool changed = false;
@@ -233,7 +278,7 @@ bool prune(Records& rows, qint64 now)
 
 struct Reminders::State {
     State(const QString& directory, std::function<qint64()> clock, StoreKind kind)
-        : path(QDir(directory).filePath("schedules.json")), lock(QDir(directory).filePath("writer.lock")), clock(std::move(clock))
+        : path(QDir(directory).filePath("schedules.json")), lock(QDir(directory).filePath("writer.lock")), clock(std::move(clock)), kind(kind)
     {
         timer.setSingleShot(true);
         QObject::connect(&timer, &QTimer::timeout, &timer, [this] {
@@ -283,6 +328,7 @@ struct Reminders::State {
     QString path;
     QLockFile lock;
     std::function<qint64()> clock;
+    const StoreKind kind;
     QTimer timer;
     Records rows;
     QByteArray fingerprint;
@@ -389,7 +435,7 @@ pr::Result<void> Reminders::createCalendar(ReminderDefinition d, ReminderCalenda
 pr::Result<void> Reminders::add(ReminderDefinition d, std::optional<ReminderCalendarRule> rule)
 {
     return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
-        if (rule ? (!validMetadata(d) || d.firstAtUtcMs || d.intervalMs) : !valid(d))
+        if (!validDraft(d, rule.has_value()))
             fail(pr::ErrorCode::InvalidArgument, "Invalid reminder definition");
         const auto index = position(rows, d.scope, d.id);
         if (index >= 0) {
@@ -400,12 +446,7 @@ pr::Result<void> Reminders::add(ReminderDefinition d, std::optional<ReminderCale
                 fail(pr::ErrorCode::ConfigConflict, "Reminder ID already has a different definition");
             return pr::Result<void>::success();
         }
-        std::shared_ptr<const ReminderCalendar> calendar;
-        if (rule) {
-            calendar = std::make_shared<ReminderCalendar>(std::move(*rule));
-            d.firstAtUtcMs = calendar->next(now);
-        }
-        if (d.firstAtUtcMs <= now) fail(pr::ErrorCode::InvalidArgument, "Reminder must start in the future");
+        auto calendar = resolveTiming(d, std::move(rule), now);
         int live = 0, local = 0;
         for (const auto& row : rows) if (!row.finished) {
             ++live;
@@ -446,17 +487,58 @@ pr::Result<void> Reminders::cancel(const QString& scope, const QString& id)
     return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
         const auto index = position(rows, scope, id);
         if (index < 0) fail(pr::ErrorCode::InvalidArgument, "Unknown reminder in this history scope");
-        if (!rows.at(index).entry.cancelled) {
-            auto row = rows.takeAt(index);
-            row.entry.cancelled = true;
-            row.entry.nextAtUtcMs = row.entry.pendingAtUtcMs = 0;
-            row.finished = now;
-            rows.append(std::move(row));
-            changed = true;
-        }
+        changed = cancelRecord(rows, index, now) || changed;
         return pr::Result<void>::success();
     });
 }
+
+pr::Result<void> Reminders::update(const ReminderCalendarEntry& expected, ReminderEdit edit)
+{
+    return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
+        if (state_->kind != StoreKind::Reminders)
+            fail(pr::ErrorCode::InvalidArgument, "Only conversation reminders can be edited");
+        auto& row = rows[expectedPosition(rows, expected)];
+        if (row.finished) fail(pr::ErrorCode::ConfigConflict, "Reminder has already ended");
+        auto definition = row.entry.definition;
+        definition.title = std::move(edit.title);
+        definition.prompt = std::move(edit.prompt);
+        if (edit.timing) {
+            if (row.entry.pendingAtUtcMs)
+                fail(pr::ErrorCode::ConfigConflict, "A reminder occurrence is awaiting delivery");
+            auto& timing = *edit.timing;
+            definition.firstAtUtcMs = timing.firstAtUtcMs;
+            definition.intervalMs = timing.intervalMs;
+            if (!validDraft(definition, timing.calendar.has_value()))
+                fail(pr::ErrorCode::InvalidArgument, "Invalid reminder definition");
+            // A replacement must not reuse an acknowledged occurrence after a clock rollback.
+            auto calendar = resolveTiming(definition, std::move(timing.calendar),
+                                          std::max(now, row.entry.lastAcknowledgedAtUtcMs));
+            row.entry.nextAtUtcMs = definition.firstAtUtcMs;
+            row.entry.lastAcknowledgedAtUtcMs = 0;
+            row.calendar = std::move(calendar);
+            changed = true;
+        } else if (!validMetadata(definition)) {
+            fail(pr::ErrorCode::InvalidArgument, "Invalid reminder title or prompt");
+        }
+        changed = !same(row.entry.definition, definition) || changed;
+        row.entry.definition = std::move(definition);
+        return pr::Result<void>::success();
+    });
+}
+
+pr::Result<void> Reminders::cancel(const ReminderCalendarEntry& expected)
+{
+    return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
+        if (state_->kind != StoreKind::Reminders)
+            fail(pr::ErrorCode::InvalidArgument, "Only conversation reminders can be managed");
+        const auto index = expectedPosition(rows, expected);
+        if (rows.at(index).finished && !rows.at(index).entry.cancelled)
+            fail(pr::ErrorCode::ConfigConflict, "Reminder has already ended");
+        changed = cancelRecord(rows, index, now) || changed;
+        return pr::Result<void>::success();
+    });
+}
+
 pr::Result<void> Reminders::acknowledge(const QString& scope, const QString& id, qint64 due)
 {
     return state_->transaction<void>([&](Records& rows, qint64 now, bool& changed) {
