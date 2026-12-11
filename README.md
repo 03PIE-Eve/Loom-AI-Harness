@@ -32,6 +32,8 @@ Version 0.7.0 publishes `loom.ai.harness.workspace-read` when the LLM read-autho
 
 Harness verifies the returned snapshot and returns at most 4 KiB of encoded excerpt, starting at the authorized line. A separate Run journal reservation records the action identifiers and selection, file and result digests. It preserves the original search receipt and keeps paths and excerpts outside the journal. The LLM accepts the completed receipt before Harness returns the result to the caller. Either provider can retire and cancel the read independently of material tools and reminders.
 
+Version 0.12.0 adds local retention for workspace read results over 4 KiB, up to the existing 4 MiB limit. An optional Contracts 1.25 authorization service grants retention for the approved read and checks each subsequent local open. The full UTF-8 snapshot stays in the Harness journal area. The model receives the same bounded excerpt with the relative file and line. Older authorization providers continue to use excerpt-only reads.
+
 ## Conversation reminders
 
 Version 0.3.0 publishes `loom.ai.harness.reminders` from an independent child runtime. A client supplies its history scope, conversation ID, caller-generated reminder ID, title, prompt, first UTC timestamp in milliseconds and interval. Scheduled dates and relative delays both use that timestamp. Zero interval means once. Repeated reminders use a fixed interval of at least 60 seconds. The caller's history scope must be 64 lowercase hexadecimal characters. Reminder IDs may use up to 128 ASCII letters, digits, underscores and hyphens. The conversation ID, title and prompt support up to 256, 160 and 4096 UTF-16 units respectively.

@@ -1,6 +1,7 @@
 #include "action_journal.hpp"
 #include "service.hpp"
 
+#include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
@@ -8,6 +9,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QSaveFile>
 #include <QTemporaryDir>
 #include <cstdio>
 #include <stdexcept>
@@ -149,7 +151,7 @@ public:
         ++reads;
         check(root.path.endsWith("private-root") && root.identity == "verified-root" && relativeFile == file &&
               expected == requestedSha, "Files received a different root, path or expected digest");
-        output->utf8 = changed ? QByteArray("NEW FILE CONTENT") : payload;
+        output->utf8 = changed ? QByteArray("NEW FILE CONTENT") : contents;
         output->sha256 = digest(output->utf8);
         if (!hold) return completedTask();
         pending.emplace();
@@ -158,6 +160,7 @@ public:
     }
 
     QByteArray requestedSha = digest(payload);
+    QByteArray contents = payload;
     bool changed = false, hold = false;
     int reads = 0;
     std::optional<Promise<void>> pending;
@@ -308,12 +311,294 @@ void exercise()
 
     check(checked(settled(kernel.close())).quiescent, "Harness kernel retained workspace read resources");
 }
+
+auto keyFields(const WorkspaceReadArtifactKey& key)
+{
+    return std::tie(key.id, key.workspaceId, key.runId, key.actionId, key.selectionSha256, key.projectionSha256, key.fileSha256);
+}
+
+class ArtifactAuthorization final : public WorkspaceReadArtifactAuthorizationPort {
+public:
+    ArtifactAuthorization(const Authorization& owner, const Files& files) : owner(owner), files(files) {}
+
+    Result<bool> retain(const WorkspaceReadAction& action, const WorkspaceReadTicket& ticket,
+                        const WorkspaceReadSelection& selection) override
+    {
+        ++retained;
+        const auto row = readReceipt(owner.journal, action.runId);
+        check(action == owner.approved && files.reads == expectedReads && owner.checkouts == expectedCheckouts + 1 &&
+              row.value("status") == "dispatching" && row.value("harnessApproved") == true &&
+              ticket.id == action.actionId && ticket.selectionSha256 == workspaceReadSelectionDigest(owner.selection) &&
+              workspaceReadSelectionDigest(selection) == ticket.selectionSha256,
+              "Full read retention preceded durable approval and owner checkout, or changed the selected scope");
+        if (denyRetain) return Result<bool>::failure(makeError(ErrorCode::OperationCancelled, "Artifact grant withdrawn"));
+        return Result<bool>::success(optIn);
+    }
+
+    Result<void> publish(const WorkspaceReadReceipt& receipt, const QString& ticket, const WorkspaceReadArtifactKey& key) override
+    {
+        ++publications;
+        const auto& action = receipt.action;
+        const auto row = readReceipt(owner.journal, action.runId);
+        const QDir storage(owner.journal.filePath("workspace-read-artifacts"));
+        const auto stored = action_journal::path(storage, QString::fromLatin1(key.id));
+        check(action == owner.approved && ticket == action.actionId && owner.completed == expectedCompletions + 1 &&
+              files.reads == expectedReads + 1 && row.value("status") == "completed" && row.value("ownerCheckout") == true &&
+              key.workspaceId == owner.selection.scope.workspaceId && key.runId == action.runId && key.actionId == action.actionId &&
+              key.selectionSha256 == receipt.selectionSha256 && key.fileSha256 == receipt.fileSha256 &&
+              key.projectionSha256 == receipt.resultSha256 && key.projectionSha256 == digest(owner.accepted) &&
+              validWorkspaceReadArtifactKey(key) && key.id == workspaceReadArtifactId(ticket, key) && !load(stored).isEmpty(),
+              "Publication lacked durable bytes, a verified completed receipt, or the exact owner tuple");
+        if (denyPublish) return Result<void>::failure(makeError(ErrorCode::OperationCancelled, "Artifact publication withdrawn"));
+        published = key;
+        return Result<void>::success();
+    }
+
+    Result<void> authorizeOpen(const WorkspaceReadArtifactKey& key) override
+    {
+        ++opens;
+        if (published && keyFields(key) == keyFields(*published) && key.workspaceId == audience) return Result<void>::success();
+        return Result<void>::failure(makeError(ErrorCode::InvalidArgument, "Artifact is outside the current history owner"));
+    }
+
+    const Authorization& owner;
+    const Files& files;
+    QString audience = QStringLiteral("workspace");
+    std::optional<WorkspaceReadArtifactKey> published;
+    bool optIn = false, denyRetain = false, denyPublish = false;
+    int expectedReads = 0, expectedCheckouts = 0, expectedCompletions = 0;
+    int retained = 0, publications = 0, opens = 0;
+};
+
+template<class Port>
+auto registerFixture(Kernel& kernel, const char* name, const char* key, std::shared_ptr<Port> provider)
+{
+    return checked(kernel.registerPlugin(name, [key, provider = std::move(provider)](Context context) {
+        const auto provided = context.provide<Port>({key}, provider);
+        return provided.hasValue() ? completedTask() : failedTask(provided.error());
+    }, {}, {ServiceOutput::of<Port>({key})}));
+}
+
+Result<WorkspaceReadArtifact> openArtifact(Kernel& kernel, const WorkspaceReadArtifactKey& key)
+{
+    const auto service = kernel.services().find<WorkspaceReadArtifactPort>({workspaceReadArtifactKey});
+    if (!service.hasValue()) return Result<WorkspaceReadArtifact>::failure(service.error());
+    std::optional<Result<WorkspaceReadArtifact>> opened;
+    const auto access = service.value().withService([&](WorkspaceReadArtifactPort& provider) { opened.emplace(provider.open(key)); });
+    return access.hasValue() ? std::move(*opened) : Result<WorkspaceReadArtifact>::failure(access.error());
+}
+
+void awaitArtifactOwner(Kernel& kernel, const ArtifactAuthorization& owner)
+{
+    const QByteArray hex(64, 'a');
+    const WorkspaceReadArtifactKey unknown{hex, "workspace", "binding-check-run", "binding-check-action", hex, hex, hex};
+    const auto before = owner.opens;
+    waitFor([&] {
+        if (owner.opens != before) return true;
+        check(!openArtifact(kernel, unknown).hasValue(), "An unknown artifact passed authorization while binding");
+        return owner.opens != before;
+    });
+}
+
+void writeFixture(const QString& path, const QByteArray& contents)
+{
+    QSaveFile file(path);
+    check(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size() && file.commit(),
+          "Could not mutate isolated artifact storage for a negative check");
+}
+
+void exerciseArtifacts()
+{
+    QTemporaryDir directory;
+    check(directory.isValid(), "Could not create isolated read artifact storage");
+    const QDir journal(directory.path());
+    const QDir storage(journal.filePath("workspace-read-artifacts"));
+    const auto filesOnDisk = [&] { return storage.entryList(QDir::Files | QDir::Hidden); };
+    const auto config = QJsonDocument(QJsonObject{{"journalDir", directory.path()}}).toJson().toStdString();
+    Kernel kernel(std::make_shared<qt::QtScheduler>());
+    const auto harness = checked(kernel.mount(checked(kernel.registerPlugin("harness.artifact-test", activateHarness)), config));
+    checked(settled(harness.whenActiveAfter()));
+    const auto files = std::make_shared<Files>();
+    const auto filesInstance = checked(kernel.mount(registerFixture<WorkspaceFilesPort>(kernel, "artifact.files", workspaceFilesKey, files)));
+    checked(settled(filesInstance.whenActiveAfter()));
+    const auto owner = std::make_shared<Authorization>(journal);
+    const auto source = checked(kernel.mount(registerFixture<WorkspaceReadAuthorizationPort>(kernel, "artifact.read-owner", workspaceReadAuthorizationKey, owner)));
+    checked(settled(source.whenActiveAfter()));
+    const auto findRead = [&] { return kernel.services().find<WorkspaceReadToolPort>({workspaceReadToolKey}); };
+    waitFor([&] { return findRead().hasValue(); });
+    auto tool = checked(findRead());
+    ToolDescription description;
+    checked(tool.withService([&](WorkspaceReadToolPort& provider) { description = provider.describe(); }));
+
+    const auto artifactOwner = std::make_shared<ArtifactAuthorization>(*owner, *files);
+    QVector<PublicUpdate> updates;
+    std::shared_ptr<ToolReply> reply;
+    WorkspaceReadAction action{{}, "local-read", "wire-read", description.generation, file};
+    const auto submit = [&](const char* run, CancellationToken cancel = {}) {
+        action.runId = QString::fromLatin1(run);
+        owner->approved = action;
+        artifactOwner->expectedReads = files->reads;
+        artifactOwner->expectedCheckouts = owner->checkouts;
+        artifactOwner->expectedCompletions = owner->completed;
+        updates.clear();
+        reply = std::make_shared<ToolReply>();
+        auto pending = tool.invoke([&](WorkspaceReadToolPort& provider) {
+            return provider.execute(action, cancel, [&](const PublicUpdate& update) { updates.append(update); }, reply);
+        });
+        check(!pending.isReady() && files->reads == artifactOwner->expectedReads &&
+              owner->checkouts == artifactOwner->expectedCheckouts && updates.size() == 1 &&
+              updates.front().kind == "approval_requested" && readReceipt(journal, action.runId).value("status") == "awaiting",
+              "A read started before its specific approval");
+        return pending;
+    };
+    const auto answer = [&](bool allow = true) {
+        bool accepted = false;
+        checked(tool.withService([&](WorkspaceReadToolPort& provider) { accepted = provider.answer(action.runId, action.actionId, allow); }));
+        return accepted;
+    };
+    const auto setSnapshot = [&](const QByteArray& bytes) {
+        files->contents = bytes;
+        files->requestedSha = owner->selection.expectedSha256 = digest(bytes);
+    };
+    const QByteArray tail("\nORIGINAL-HARNESS-ONLY-TAIL\n");
+    const auto large = payload + tail;
+    setSnapshot(large);
+    const auto withoutArtifactOwner = submit("legacy-no-retention-port");
+    check(answer() && settled(withoutArtifactOwner).hasValue() && filesOnDisk().isEmpty(),
+          "The legacy route required an optional owner or saved a full artifact");
+    const auto legacy = reply->text.toUtf8();
+    const auto projection = QJsonDocument::fromJson(legacy).object();
+    check(projection.size() == 4 && projection.value("file") == file && projection.value("first_line") == 2 &&
+          projection.value("truncated") == true && projection.value("text").toString().startsWith("CONFIRMED-READ") &&
+          legacy.size() <= maxWorkspaceToolResultBytes && !legacy.contains(tail.trimmed()) && !legacy.contains("prior line"),
+          "The legacy model projection exceeded its original bounded source fields");
+
+    const auto authorization = registerFixture<WorkspaceReadArtifactAuthorizationPort>(kernel, "artifact.owner", workspaceReadArtifactAuthorizationKey, artifactOwner);
+    auto authorizationInstance = checked(kernel.mount(authorization));
+    checked(settled(authorizationInstance.whenActiveAfter()));
+    awaitArtifactOwner(kernel, *artifactOwner);
+    const auto optOut = submit("legacy-explicit-opt-out");
+    check(answer(), "Explicit opt-out blocked legacy read approval");
+    checked(settled(optOut));
+    check(reply->text.toUtf8() == legacy && artifactOwner->retained == 1 && artifactOwner->publications == 0 &&
+          filesOnDisk().isEmpty(), "Explicit opt-out changed or persisted the legacy projection");
+
+    artifactOwner->optIn = true;
+    const auto denied = submit("artifact-user-denied");
+    check(answer(false) && !settled(denied).hasValue() && artifactOwner->retained == 1 &&
+          files->reads == artifactOwner->expectedReads && filesOnDisk().isEmpty(), "User denial reached full-read retention or Files");
+    artifactOwner->denyRetain = true;
+    const auto revoked = submit("artifact-grant-withdrawn");
+    answer();
+    check(!settled(revoked).hasValue() && artifactOwner->retained == 2 && files->reads == artifactOwner->expectedReads &&
+          reply->text.isEmpty() && filesOnDisk().isEmpty(), "Revoked artifact grant still read or delivered data");
+    artifactOwner->denyRetain = false;
+
+    setSnapshot("small skipped first line\nsmall retained second line");
+    const auto small = submit("small-read-opted-in");
+    check(answer() && settled(small).hasValue() && reply->text.contains("small retained second line") &&
+          !reply->text.contains("small skipped first line") && artifactOwner->publications == 0 && filesOnDisk().isEmpty(),
+          "A small read written from a later line created a full artifact");
+
+    setSnapshot(large);
+    files->changed = true;
+    const auto changed = submit("artifact-content-changed");
+    check(answer() && !settled(changed).hasValue() && reply->text.isEmpty() && artifactOwner->publications == 0 && filesOnDisk().isEmpty(),
+          "Replacement content produced a full artifact or model result");
+    files->changed = false;
+
+    files->hold = true;
+    CancellationSource cancelled;
+    const auto stopped = submit("artifact-caller-cancel", cancelled.token());
+    check(answer() && files->pending.has_value() && !stopped.isReady(), "Could not suspend the opted-in Files read");
+    cancelled.requestCancel();
+    waitFor([&] { return files->stopped.isCancellationRequested(); });
+    files->pending->resolve();
+    check(!settled(stopped).hasValue() && reply->text.isEmpty() && artifactOwner->publications == 0 && filesOnDisk().isEmpty(),
+          "A cancelled full read reached storage or the model");
+
+    const auto retired = submit("artifact-owner-retired");
+    check(answer() && files->pending.has_value() && !retired.isReady(), "Could not hold the authorized read before owner retirement");
+    const auto stopping = authorizationInstance.stop();
+    waitFor([&] { return !kernel.services().find<WorkspaceReadArtifactAuthorizationPort>({workspaceReadArtifactAuthorizationKey}).hasValue(); });
+    files->pending->resolve();
+    check(!settled(retired).hasValue() && checked(settled(stopping)).quiescent && reply->text.isEmpty() &&
+          artifactOwner->publications == 0 && filesOnDisk().isEmpty(), "An opted-in result escaped retirement of its authorizer");
+    files->hold = false;
+    authorizationInstance = checked(kernel.mount(authorization));
+    checked(settled(authorizationInstance.whenActiveAfter()));
+    awaitArtifactOwner(kernel, *artifactOwner);
+
+    artifactOwner->denyPublish = true;
+    const auto unpublished = submit("artifact-publication-denied");
+    check(answer() && !settled(unpublished).hasValue() && artifactOwner->publications == 1 && reply->text.isEmpty() &&
+          filesOnDisk().isEmpty() && readReceipt(journal, action.runId).value("status") == "failed",
+          "Rejected publication exposed staged bytes or an accepted receipt");
+    artifactOwner->denyPublish = false;
+
+    const auto completed = submit("artifact-approved");
+    check(answer() && settled(completed).hasValue() && artifactOwner->publications == 2 && artifactOwner->published &&
+          reply->text.toUtf8() == legacy && reply->references.isEmpty(), "Opted-in read changed the bounded model result");
+    const auto key = *artifactOwner->published;
+    const auto filename = action_journal::path(storage, QString::fromLatin1(key.id));
+    const auto recordBytes = load(filename);
+    const auto record = QJsonDocument::fromJson(recordBytes).object();
+    check(filesOnDisk().size() == 1 && record.value("byte_length") == large.size() &&
+          QByteArray::fromBase64(record.value("utf8_base64").toString().toLatin1()) == large && key.fileSha256 == digest(large) &&
+          record.value("run_id") == key.runId && record.value("workspace_id") == key.workspaceId &&
+          !recordBytes.contains("private-root") && !recordBytes.contains("report-private") && !legacy.contains(key.id),
+          "The persisted artifact did not preserve exact UTF-8 or exposed source identity outside its metadata");
+    for (const auto& update : updates)
+        check(!update.text.contains(QString::fromLatin1(tail.trimmed())) && !update.text.contains(QString::fromLatin1(key.id)),
+              "A private artifact body or locator escaped via Harness public updates");
+    const auto openChecks = artifactOwner->opens;
+    check(checked(openArtifact(kernel, key)).utf8 == large && artifactOwner->opens == openChecks + 1,
+          "Exact authorized open did not return saved bytes");
+    artifactOwner->audience = QStringLiteral("foreign-workspace");
+    check(!openArtifact(kernel, key).hasValue() && artifactOwner->opens == openChecks + 2,
+          "Open reused prior authorization under a crossed owner");
+    artifactOwner->audience = key.workspaceId;
+    auto foreign = key;
+    foreign.runId = QStringLiteral("foreign-run");
+    check(!openArtifact(kernel, foreign).hasValue(), "An artifact opened through a different Run");
+
+    auto modified = record;
+    auto corrupt = large;
+    corrupt[0] = 'X';
+    modified.insert("utf8_base64", QString::fromLatin1(corrupt.toBase64()));
+    writeFixture(filename, QJsonDocument(modified).toJson(QJsonDocument::Compact));
+    check(!openArtifact(kernel, key).hasValue(), "Canonical storage with altered UTF-8 passed its original digest");
+    writeFixture(filename, recordBytes);
+    const auto receiptPath = readPath(journal, key.runId);
+    const auto receiptBytes = load(receiptPath);
+    auto receipt = QJsonDocument::fromJson(receiptBytes).object();
+    receipt.insert("resultSha256", QString(64, QChar('f')));
+    writeFixture(receiptPath, QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+    check(!openArtifact(kernel, key).hasValue(), "Valid artifact bytes ignored a changed durable read receipt");
+    writeFixture(receiptPath, receiptBytes);
+    check(checked(settled(kernel.close())).quiescent, "Artifact test kernel retained workspace read resources");
+
+    Kernel reopened(std::make_shared<qt::QtScheduler>());
+    const auto fresh = checked(reopened.mount(checked(reopened.registerPlugin("harness.artifact-reopen", activateHarness)), config));
+    checked(settled(fresh.whenActiveAfter()));
+    check(!openArtifact(reopened, key).hasValue(), "Cold storage opened without a current authorization service");
+    const auto coldOwner = std::make_shared<ArtifactAuthorization>(*owner, *files);
+    coldOwner->published = key;
+    const auto cold = checked(reopened.mount(registerFixture<WorkspaceReadArtifactAuthorizationPort>(reopened, "artifact.cold-owner", workspaceReadArtifactAuthorizationKey, coldOwner)));
+    checked(settled(cold.whenActiveAfter()));
+    awaitArtifactOwner(reopened, *coldOwner);
+    const auto readsBeforeReopen = files->reads;
+    const auto coldOpenChecks = coldOwner->opens;
+    check(checked(openArtifact(reopened, key)).utf8 == large && coldOwner->opens == coldOpenChecks + 1 && files->reads == readsBeforeReopen,
+          "Cold authorized open did not restore exact stored bytes without rereading the source");
+    check(checked(settled(reopened.close())).quiescent, "Reopened artifact kernel retained resources");
+}
 }
 
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { exercise(); }
+    try { exercise(); exerciseArtifacts(); }
     catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
