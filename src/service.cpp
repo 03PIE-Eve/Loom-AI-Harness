@@ -73,6 +73,11 @@ using PatternRoute = WorkspaceRoute<WorkspaceQueryAction, WorkspaceQueryAuthoriz
 using ReadRoute = WorkspaceRoute<WorkspaceReadAction, WorkspaceReadAuthorizationPort, WorkspaceFilesPort,
                                  WorkspaceText, WorkspaceReadReceipt>;
 
+struct ReadArtifactBinding {
+    ServiceRef<WorkspaceReadArtifactAuthorizationPort> source;
+    CancellationToken cancellation;
+};
+
 struct WorkspaceExecution {
     std::variant<LiteralRoute, PatternRoute, ReadRoute> route;
     QString ticket;
@@ -80,6 +85,7 @@ struct WorkspaceExecution {
     QString directory;
     std::optional<WorkspaceReadSelection> selection;
     QByteArray artifactBody;
+    std::optional<ReadArtifactBinding> readArtifactOwner;
 };
 
 template<typename Authorization, typename Files>
@@ -115,7 +121,7 @@ struct Pending {
 };
 
 class Harness final : public HarnessPort, public ActionReceiptPort, public WorkspaceSearchToolPort,
-                      public WorkspaceSearchArtifactPort {
+                      public WorkspaceSearchArtifactPort, public WorkspaceReadArtifactPort {
 public:
     explicit Harness(const QString& directory) : dir_(directory), writer_(dir_.filePath("writer.lock"))
     {
@@ -136,6 +142,30 @@ public:
     Result<WorkspaceSearchArtifact> open(const WorkspaceSearchArtifactKey& key) override
     {
         return workspace_search_artifact::open(dir_, key);
+    }
+
+    Result<WorkspaceReadArtifact> open(const WorkspaceReadArtifactKey& key) override
+    {
+        if (!validWorkspaceReadArtifactKey(key))
+            return Result<WorkspaceReadArtifact>::failure(makeError(ErrorCode::InvalidArgument, "Invalid workspace read artifact"));
+        if (!bindingAvailable(readArtifactBinding_))
+            return Result<WorkspaceReadArtifact>::failure(makeError(ErrorCode::DependencyMissing, "Workspace read artifact authorization is unavailable"));
+        const auto binding = *readArtifactBinding_;
+        std::optional<Result<void>> approved;
+        const auto access = binding.source.withService([&](WorkspaceReadArtifactAuthorizationPort& source) {
+            approved.emplace(source.authorizeOpen(key));
+        });
+        if (!access.hasValue()) return Result<WorkspaceReadArtifact>::failure(access.error());
+        if (!approved->hasValue()) return Result<WorkspaceReadArtifact>::failure(approved->error());
+        const auto retired = [&] { return binding.cancellation.isCancellationRequested() || lifetime_.isCancellationRequested(); };
+        if (retired())
+            return Result<WorkspaceReadArtifact>::failure(makeError(ErrorCode::OperationCancelled, "Workspace read artifact authorization retired"));
+        if (!action_journal::matchesReadArtifact(dir_, key))
+            return Result<WorkspaceReadArtifact>::failure(makeError(ErrorCode::InvalidArgument, "Workspace read artifact does not match a completed action"));
+        auto artifact = workspace_search_artifact::open(dir_, key);
+        if (retired())
+            return Result<WorkspaceReadArtifact>::failure(makeError(ErrorCode::OperationCancelled, "Workspace read artifact authorization retired"));
+        return artifact;
     }
 
     void attach(ServiceRef<MaterialToolPort> tool, ServiceRef<MaterialSourcePort> source, CancellationToken binding)
@@ -187,6 +217,19 @@ public:
     {
         readBinding_.reset();
         cancelWorkspace<ReadRoute>();
+    }
+
+    void attachReadArtifacts(ServiceRef<WorkspaceReadArtifactAuthorizationPort> source, CancellationToken binding)
+    {
+        readArtifactBinding_.emplace(ReadArtifactBinding{std::move(source), std::move(binding)});
+    }
+
+    void detachReadArtifacts()
+    {
+        readArtifactBinding_.reset();
+        for (const auto& p : active_.values())
+            if (p->workspace && p->workspace->readArtifactOwner) p->stop.requestCancel();
+        poll();
     }
 
     ToolDescription describeRead() const
@@ -393,7 +436,9 @@ private:
         p->binding = binding->cancellation;
         p->notify = std::move(update);
         p->output = std::move(output);
-        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}, {}, {}, {}, {}, {}});
+        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}, {}, {}, {}, {}, {}, {}});
+        if constexpr (std::is_same_v<Route, ReadRoute>)
+            if (bindingAvailable(readArtifactBinding_)) p->workspace->readArtifactOwner = readArtifactBinding_;
         auto& route = std::get<Route>(p->workspace->route);
         using Ticket = std::conditional_t<std::is_same_v<Route, ReadRoute>, WorkspaceReadTicket, WorkspaceSearchTicket>;
         std::optional<Result<Ticket>> prepared;
@@ -452,9 +497,27 @@ private:
                     return Result<Operation>::failure(makeError(ErrorCode::InvalidArgument, "Workspace file changed after approval"));
                 p.checkedOut = true;
                 workspace.selection = scope;
+                CancellationToken artifactLifetime;
+                if (workspace.readArtifactOwner) {
+                    artifactLifetime = workspace.readArtifactOwner->cancellation;
+                    const WorkspaceReadTicket ticket{workspace.ticket, workspace.approvalSha256};
+                    std::optional<Result<bool>> retain;
+                    const auto approved = workspace.readArtifactOwner->source.withService([&](WorkspaceReadArtifactAuthorizationPort& source) {
+                        retain.emplace(source.retain(route.action, ticket, scope));
+                    });
+                    if (!approved.hasValue()) return Result<Operation>::failure(approved.error());
+                    if (!retain->hasValue()) return Result<Operation>::failure(retain->error());
+                    if (artifactLifetime.isCancellationRequested())
+                        return Result<Operation>::failure(makeError(ErrorCode::OperationCancelled, "Workspace read artifact authorization retired"));
+                    if (!retain->value()) {
+                        workspace.readArtifactOwner.reset();
+                        artifactLifetime = {};
+                    }
+                }
                 auto operation = route.files.invoke([selection = std::move(scope), output = route.result, caller = p.caller,
-                                                      stop = p.stop.token(), binding = p.binding](WorkspaceFilesPort& files) mutable {
-                    if (caller.isCancellationRequested() || stop.isCancellationRequested() || binding.isCancellationRequested())
+                                                      stop = p.stop.token(), binding = p.binding, artifactLifetime](WorkspaceFilesPort& files) mutable {
+                    if (caller.isCancellationRequested() || stop.isCancellationRequested() || binding.isCancellationRequested() ||
+                        artifactLifetime.isCancellationRequested())
                         return fail(ErrorCode::OperationCancelled, "Workspace read cancelled");
                     return files.readText(std::move(selection.scope.root), std::move(selection.relativeFile),
                                           std::move(selection.expectedSha256), stop, std::move(output));
@@ -512,13 +575,26 @@ private:
     {
         if (!p.workspace) return available(p.action);
         if (std::holds_alternative<ReadRoute>(p.workspace->route))
-            return bindingAvailable(readBinding_) && readBinding_->generation == p.action.generation;
+            return bindingAvailable(readBinding_) && readBinding_->generation == p.action.generation &&
+                !readArtifactRetired(p);
         if (std::holds_alternative<PatternRoute>(p.workspace->route))
             return bindingAvailable(queryBinding_) && queryBinding_->generation == p.action.generation;
         return bindingAvailable(searchBinding_) && searchBinding_->generation == p.action.generation;
     }
 
-    void save(const QString& key, const Pending& p, const QString& status) const
+    static bool readArtifactRetired(const Pending& p)
+    {
+        return p.workspace && p.workspace->readArtifactOwner &&
+            p.workspace->readArtifactOwner->cancellation.isCancellationRequested();
+    }
+
+    bool cancelled(const Pending& p) const
+    {
+        return p.caller.isCancellationRequested() || p.binding.isCancellationRequested() ||
+            p.stop.token().isCancellationRequested() || readArtifactRetired(p) || lifetime_.isCancellationRequested();
+    }
+
+    void save(const QString& key, const Pending& p, const QString& status, const WorkspaceReadArtifactKey* artifact = nullptr) const
     {
         QJsonObject document{{"run", p.action.runId}, {"action", p.action.actionId}, {"name", p.action.name},
                              {"generation", p.action.generation}, {"status", status},
@@ -543,8 +619,13 @@ private:
             document.insert("snapshotSha256", QString::fromLatin1(p.material.sha256));
             if (status == "completed") document.insert("references", QJsonArray::fromStringList(p.toolOutput->references));
         }
-        if (status == "completed")
+        if (status == "completed") {
             document.insert("resultSha256", QString::fromLatin1(hash(p.toolOutput->text.toUtf8())));
+            if (artifact) {
+                document.insert("artifactId", QString::fromLatin1(artifact->id));
+                document.insert("artifactWorkspace", artifact->workspaceId);
+            }
+        }
         const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
         if (bytes.size() > action_journal::maxReceiptBytes)
             throw std::runtime_error("Harness action metadata exceeds the journal limit");
@@ -554,22 +635,46 @@ private:
             throw std::runtime_error("Cannot commit Harness action journal");
     }
 
+    std::optional<ErrorInfo> publishReadArtifact(const QString& key, const Pending& p, const QByteArray& projectionSha256,
+                                                 std::optional<WorkspaceReadArtifactKey>& staged)
+    {
+        const auto& workspace = *p.workspace;
+        const auto* route = std::get_if<ReadRoute>(&workspace.route);
+        if (!route || !workspace.readArtifactOwner || route->result->utf8.size() <= maxWorkspaceToolResultBytes) return {};
+
+        WorkspaceReadArtifactKey artifact{{}, workspace.selection->scope.workspaceId, p.action.runId, p.action.actionId,
+                                          workspace.approvalSha256, projectionSha256, route->result->sha256};
+        artifact.id = workspaceReadArtifactId(workspace.ticket, artifact);
+        if (!workspace_search_artifact::save(dir_, artifact, route->result->utf8))
+            return makeError(ErrorCode::ConfigIo, "Cannot save the retained workspace read result");
+        staged = std::move(artifact);
+        if (cancelled(p)) return makeError(ErrorCode::OperationCancelled, "Workspace read artifact authorization retired");
+        save(key, p, "completed", &*staged);
+
+        std::optional<Result<void>> accepted;
+        const WorkspaceReadReceipt receipt{route->action, staged->selectionSha256, staged->fileSha256, staged->projectionSha256};
+        const auto access = workspace.readArtifactOwner->source.withService([&](WorkspaceReadArtifactAuthorizationPort& source) {
+            accepted.emplace(source.publish(receipt, workspace.ticket, *staged));
+        });
+        if (!access.hasValue()) return access.error();
+        if (!accepted->hasValue()) return accepted->error();
+        if (cancelled(p)) return makeError(ErrorCode::OperationCancelled, "Workspace read artifact authorization retired");
+        return {};
+    }
+
     void finish(const QString& key, const std::shared_ptr<Pending>& p, const QString& status,
                 std::optional<ErrorInfo> error = {})
     {
         active_.remove(key);
         if (!p->workspace) discard(*p);
+        std::optional<WorkspaceReadArtifactKey> stagedReadArtifact;
         try {
             save(key, *p, status);
             auto publishedStatus = status;
             if (!error && p->workspace) {
                 auto& workspace = *p->workspace;
-                const auto cancelled = [&] {
-                    return p->caller.isCancellationRequested() || p->binding.isCancellationRequested() ||
-                           p->stop.token().isCancellationRequested() || lifetime_.isCancellationRequested();
-                };
                 const auto resultSha256 = hash(p->toolOutput->text.toUtf8());
-                if (!cancelled()) {
+                if (!cancelled(*p)) {
                     error = std::visit([&](auto& route) -> std::optional<ErrorInfo> {
                         using Route = std::decay_t<decltype(route)>;
                         using Receipt = typename Route::ReceiptType;
@@ -588,7 +693,8 @@ private:
                         return {};
                     }, workspace.route);
                 }
-                if (!error && cancelled())
+                if (!error && !cancelled(*p)) error = publishReadArtifact(key, *p, resultSha256, stagedReadArtifact);
+                if (!error && cancelled(*p))
                     error = makeError(ErrorCode::OperationCancelled, "Workspace action retired during delivery");
                 if (error) {
                     publishedStatus = "failed";
@@ -606,6 +712,10 @@ private:
         } catch (const std::exception& e) {
             error = makeError(ErrorCode::CallbackFailed, e.what());
         }
+        if (error && stagedReadArtifact) {
+            workspace_search_artifact::discard(dir_, *stagedReadArtifact);
+            try { save(key, *p, "failed"); } catch (const std::exception&) {}
+        }
         if (p->workspace) discard(*p);
         if (error) p->done.reject(std::move(*error));
         else p->done.resolve();
@@ -618,8 +728,7 @@ private:
         for (const auto& key : active_.keys()) {
             const auto p = active_.value(key);
             if (!p) continue;
-            if (p->caller.isCancellationRequested() || p->binding.isCancellationRequested()
-                || lifetime_.isCancellationRequested()) p->stop.requestCancel();
+            if (cancelled(*p)) p->stop.requestCancel();
             const bool cancelled = p->stop.token().isCancellationRequested();
             const auto cancelReason = p->workspace ? "Workspace action cancelled" : "Read cancelled";
             if (p->enteringTool) continue;
@@ -676,6 +785,7 @@ private:
     std::optional<LiteralBinding> searchBinding_;
     std::optional<PatternBinding> queryBinding_;
     std::optional<ReadBinding> readBinding_;
+    std::optional<ReadArtifactBinding> readArtifactBinding_;
     QHash<QString, std::shared_ptr<Pending>> active_;
 };
 
@@ -773,6 +883,7 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
                 service->detachSearch();
                 service->detachQuery();
                 service->detachRead();
+                service->detachReadArtifacts();
                 return completedTask();
             });
             return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
@@ -783,9 +894,12 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         auto receipts = ctx.provide<ActionReceiptPort>({actionReceiptsKey}, service);
         if (!receipts.hasValue()) return failedTask(receipts.error());
         auto artifacts = ctx.provide<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey}, service);
-        return artifacts.hasValue() ? lifetime.value().ready() : failedTask(artifacts.error());
+        if (!artifacts.hasValue()) return failedTask(artifacts.error());
+        auto retainedReads = ctx.provide<WorkspaceReadArtifactPort>({workspaceReadArtifactKey}, service);
+        return retainedReads.hasValue() ? lifetime.value().ready() : failedTask(retainedReads.error());
     }, {}, {ServiceOutput::of<HarnessPort>({harnessKey}), ServiceOutput::of<ActionReceiptPort>({actionReceiptsKey}),
-            ServiceOutput::of<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey})});
+            ServiceOutput::of<WorkspaceSearchArtifactPort>({workspaceSearchArtifactKey}),
+            ServiceOutput::of<WorkspaceReadArtifactPort>({workspaceReadArtifactKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
     Runtime reminders([](Context ctx) {
@@ -904,5 +1018,18 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
         ServiceRequirement::of<WorkspaceFilesPort>({workspaceFilesKey})},
        {ServiceOutput::of<WorkspaceReadToolPort>({workspaceReadToolKey})});
     auto readAttached = root.inject(read);
-    return readAttached.hasValue() ? completedTask() : failedTask(readAttached.error());
+    if (!readAttached.hasValue()) return failedTask(readAttached.error());
+    Runtime readArtifacts([service](Context ctx) {
+        auto source = ctx.consume<WorkspaceReadArtifactAuthorizationPort>({workspaceReadArtifactAuthorizationKey});
+        if (!source.hasValue()) return failedTask(source.error());
+        auto binding = ctx.effect([service, source = source.value()](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([service] { service->detachReadArtifacts(); return completedTask(); });
+            if (!cleanup.hasValue()) return failedTask(cleanup.error());
+            service->attachReadArtifacts(source, setup.cancellation());
+            return completedTask();
+        }, "workspace read artifact authorization binding");
+        return binding.hasValue() ? binding.value().ready() : failedTask(binding.error());
+    }, {ServiceRequirement::of<WorkspaceReadArtifactAuthorizationPort>({workspaceReadArtifactAuthorizationKey})});
+    auto artifactsAttached = root.inject(readArtifacts);
+    return artifactsAttached.hasValue() ? completedTask() : failedTask(artifactsAttached.error());
 }

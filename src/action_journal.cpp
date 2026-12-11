@@ -97,23 +97,12 @@ ActionReceipt decode(const QJsonObject& document, const QString& runId, const QS
     } else if (document.size() != 9) return {};
     return receipt;
 }
-}
 
-ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId)
+QJsonObject readRecord(const QString& filename)
 {
-    if (runId.isEmpty() || actionId.isEmpty()) return {};
-    const auto filename = path(directory, key(runId, actionId));
-    std::error_code ec;
-    const auto fileStatus = std::filesystem::symlink_status(filename.toStdWString(), ec);
-    if (fileStatus.type() == std::filesystem::file_type::not_found &&
-        (!ec || ec == std::errc::no_such_file_or_directory) && directory.exists()) {
-        ActionReceipt absent;
-        absent.status = Status::Absent;
-        absent.runId = runId;
-        absent.actionId = actionId;
-        return absent;
-    }
-    if (ec || !std::filesystem::is_regular_file(fileStatus)) return {};
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(filename.toStdWString(), error)) || error)
+        return {};
     QFile file(filename);
     if (!file.open(QIODevice::ReadOnly) || file.size() > maxReceiptBytes) return {};
     const auto bytes = file.read(maxReceiptBytes + 1);
@@ -122,7 +111,38 @@ ActionReceipt lookup(const QDir& directory, const QString& runId, const QString&
     // The writer uses compact QJsonDocument encoding. Reject duplicate keys
     // that Qt would otherwise collapse, along with unexpected journal formats.
     if (!document.isObject() || document.toJson(QJsonDocument::Compact) != bytes) return {};
-    return decode(document.object(), runId, actionId);
+    return document.object();
+}
+}
+
+ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId)
+{
+    if (runId.isEmpty() || actionId.isEmpty()) return {};
+    const auto journalKey = key(runId, actionId);
+    if (vacant(directory, journalKey)) {
+        ActionReceipt absent;
+        absent.status = Status::Absent;
+        absent.runId = runId;
+        absent.actionId = actionId;
+        return absent;
+    }
+    return decode(readRecord(path(directory, journalKey)), runId, actionId);
+}
+
+bool matchesReadArtifact(const QDir& directory, const WorkspaceReadArtifactKey& artifact)
+{
+    if (!validWorkspaceReadArtifactKey(artifact)) return false;
+    const auto record = readRecord(path(directory, workspaceReadKey(artifact.runId)));
+    return record.size() == 13 && record.value("status") == "completed" &&
+        record.value("name") == QLatin1String(workspaceReadToolName) &&
+        record.value("run") == artifact.runId && record.value("action") == artifact.actionId &&
+        !record.value("generation").toString().isEmpty() && !record.value("wireCallId").toString().isEmpty() &&
+        record.value("harnessApproved").toBool() && record.value("ownerCheckout").toBool() &&
+        record.value("artifactId") == QString::fromLatin1(artifact.id) &&
+        record.value("artifactWorkspace") == artifact.workspaceId &&
+        record.value("selectionSha256") == QString::fromLatin1(artifact.selectionSha256) &&
+        record.value("resultSha256") == QString::fromLatin1(artifact.projectionSha256) &&
+        record.value("fileSha256") == QString::fromLatin1(artifact.fileSha256);
 }
 
 } // namespace action_journal
