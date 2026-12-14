@@ -22,7 +22,9 @@ An existing receipt reserves the action. Awaiting and dispatching describe the l
 
 Version 0.5.0 publishes `loom.ai.harness.workspace-search` when the workspace search provider and LLM authorization service are both active. The tool searches the workspace directory authorized for the current Run. The Harness records the local action and original model tool call identifiers, writes a dispatch checkpoint after the user's approval and checks that the directory matches the authorization ticket. A Run can record one search action.
 
-The Harness verifies that the provider's matches belong to the approved directory and share the requested literal query. It returns up to 20 matches within 4 KiB of encoded results. The model gets relative file names, line numbers and excerpts. The LLM gets the same matches with file digests for verified navigation. The journal stores the search status and digests for the scope and result. File contents, queries and paths stay in the authorized operation. Search cancellation waits for the Files operation to settle.
+The Harness verifies that the provider's matches belong to the approved directory and share the requested literal query. It returns up to 20 matches within 4 KiB of encoded results. The model gets relative file names, line numbers and excerpts. Session gets the same matches with file digests for verified navigation. The action receipt stores the search status and digests for the scope and result. Search cancellation waits for the Files operation to settle.
+
+Version 0.14.0 separates permission to run a literal search from permission to keep extra matches. Harness binds the optional `loom.ai.session.workspace-search-retention` provider when accepting the action. Only after Session accepts the completed receipt can the same live provider authorize the full artifact key, including the ticket-derived ID, Run, action, approved scope and model projection digests. An ordinary search with this permission may keep the bounded local result in `journalDir/workspace-search-artifacts`. Search skills and goal searches do not grant that permission. A missing, retired or declining provider leaves the approved projection available without saving the extended list. Existing artifacts remain readable with their original keys.
 
 Version 0.6.0 adds `loom.ai.harness.workspace-query` when Files and the LLM publish the typed query ports. Glob returns relative file paths and UTC modification times. Regex returns excerpts and zero-based UTF-16 columns and lengths. Both use the same approval and output limits as literal search. A Run can record one action across all three tools. The typed receipt adds a digest of the tool name, pattern and include filter.
 
@@ -50,7 +52,7 @@ Version 0.4.0 adds `loom.ai.harness.reminder-calendar`. Create daily reminders w
 
 ## Distribution
 
-This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 1.19 CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+This service builds against the installed PluginRuntime SDK and the separately installed LoomAiContracts 2.9.0 or later compatible CMake package. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release
