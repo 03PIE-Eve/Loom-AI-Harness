@@ -1,4 +1,5 @@
 #include "action_journal.hpp"
+#include "local_data_uninstall.hpp"
 #include "service.hpp"
 #include <loom_ai/workspace_query_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
@@ -567,6 +568,7 @@ void exercise()
     tampered.close();
     check(bytes.contains("excerpt-secret") && !bytes.contains("pattern-secret") && !bytes.contains("private-root"),
           "Artifact contains unrelated query or root data");
+    const auto original = bytes;
     bytes.replace("excerpt-secret", "changed-secret");
     check(tampered.open(QIODevice::WriteOnly | QIODevice::Truncate) && tampered.write(bytes) == bytes.size(),
           "Cannot persist artifact tamper");
@@ -631,6 +633,14 @@ void exercise()
           "Optional artifact storage failure changed the authorized model result");
     check(QDir().rmdir(blockedPath), "Cannot remove blocked artifact destination");
     check(checked(*result(kernel.close())).quiescent, "Harness kernel did not close");
+    const auto cleanup = [&] { return loom_ai::deleteHarnessLocalData(journal.path(), {QString::fromStdString(config)}); };
+    check(!cleanup().hasValue() && QFile::exists(regexPath) && !artifactDirectory.entryList(QDir::Files).isEmpty(),
+          "Data removal accepted a search artifact with a damaged digest");
+    check(tampered.open(QIODevice::WriteOnly | QIODevice::Truncate) && tampered.write(original) == original.size(),
+          "Cannot restore search artifact");
+    tampered.close();
+    check(cleanup().hasValue() && artifactDirectory.entryList(QDir::Files).isEmpty() &&
+          QDir(journal.path()).entryList(QDir::Files).isEmpty(), "Search receipts or artifacts survived removal");
 }
 }
 

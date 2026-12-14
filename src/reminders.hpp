@@ -7,6 +7,9 @@ class Reminders final : public loom_ai::ports::ReminderPort, public loom_ai::por
                         public loom_ai::ports::ReminderManagementPort {
 public:
     enum class StoreKind { Reminders, WorkflowSchedules, RecurringWorkflowSchedules };
+    static constexpr qint64 maxSnapshotBytes = 32 * 1024 * 1024;
+    static QByteArray storeVersion(StoreKind);
+    static bool validSnapshot(const QByteArray&);
     explicit Reminders(QString directory, std::function<qint64()> clock, StoreKind kind = StoreKind::Reminders);
     ~Reminders();
     void retire();
