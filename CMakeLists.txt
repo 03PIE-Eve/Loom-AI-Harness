@@ -14,7 +14,7 @@ target_include_directories(loom_ai_harness_service PUBLIC src)
 plugin_runtime_add_qt_plugin(loom_ai_harness SOURCE src/plugin.cpp MODULE_ID org.loom.ai.harness
     PLUGIN_ID loom.ai.harness MODULE_VERSION ${PROJECT_VERSION})
 target_link_libraries(loom_ai_harness PRIVATE loom_ai_harness_service)
-plugin_runtime_add_extension_package(loom_ai_harness PACKAGE_JSON package.json README README.md LICENSE third_party/supertinycron/LICENSE.txt)
+plugin_runtime_add_extension_package(loom_ai_harness RELEASE PACKAGE_JSON package.json README README.md LICENSE third_party/supertinycron/LICENSE.txt)
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
