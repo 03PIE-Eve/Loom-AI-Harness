@@ -17,14 +17,7 @@ using namespace loom_ai::ports;
 using plugin_runtime::ErrorCode;
 using plugin_runtime::Result;
 
-namespace {
-struct ArtifactStorage {
-    const char* directory;
-    qint64 maxStoredBytes;
-    const char* unavailableMessage;
-};
-
-constexpr ArtifactStorage searchStorage{"workspace-search-artifacts", maxWorkspaceSearchArtifactBytes + 4096,
+const ArtifactStorage searchStorage{"workspace-search-artifacts", maxWorkspaceSearchArtifactBytes + 4096,
                                         "Workspace search artifact is unavailable"};
 
 constexpr qint64 base64Length(qint64 bytes)
@@ -32,8 +25,12 @@ constexpr qint64 base64Length(qint64 bytes)
     return ((bytes + 2) / 3) * 4;
 }
 
-constexpr ArtifactStorage readStorage{"workspace-read-artifacts", base64Length(maxWorkspaceReadArtifactBytes) + 4096,
+const ArtifactStorage readStorage{"workspace-read-artifacts", base64Length(maxWorkspaceReadArtifactBytes) + 4096,
                                       "Workspace read artifact is unavailable"};
+
+namespace {
+Result<WorkspaceSearchArtifact> decode(const WorkspaceSearchArtifactKey&, QJsonObject);
+Result<WorkspaceReadArtifact> decode(const WorkspaceReadArtifactKey&, QJsonObject);
 
 QJsonObject lineHit(const WorkspaceMatch& match)
 {
@@ -166,7 +163,12 @@ plugin_runtime::Result<WorkspaceSearchArtifact> open(const QDir& journal, const 
     if (!validWorkspaceSearchArtifactKey(key)) return unavailable<WorkspaceSearchArtifact>(searchStorage, ErrorCode::InvalidArgument);
     auto opened = openRecord(journal, searchStorage, key.id);
     if (!opened.hasValue()) return Result<WorkspaceSearchArtifact>::failure(opened.error());
-    auto record = std::move(opened.value());
+    return decode(key, std::move(opened.value()));
+}
+
+namespace {
+Result<WorkspaceSearchArtifact> decode(const WorkspaceSearchArtifactKey& key, QJsonObject record)
+{
     const auto payload = record.take("body");
     const auto expected = record.take("sha256").toString().toLatin1();
     if (record != identity(key) || !payload.isObject() || !workspace_search::validDigest(expected))
@@ -176,6 +178,7 @@ plugin_runtime::Result<WorkspaceSearchArtifact> open(const QDir& journal, const 
         return unavailable<WorkspaceSearchArtifact>(searchStorage, ErrorCode::AbiProtocol);
     return Result<WorkspaceSearchArtifact>::success({std::move(bytes), expected});
 }
+} // namespace
 
 bool save(const QDir& journal, const WorkspaceReadArtifactKey& key, const QByteArray& utf8)
 {
@@ -193,7 +196,12 @@ Result<WorkspaceReadArtifact> open(const QDir& journal, const WorkspaceReadArtif
     if (!plainPath(journal.absolutePath(), true)) return unavailable<WorkspaceReadArtifact>(readStorage, ErrorCode::ConfigIo);
     auto opened = openRecord(journal, readStorage, key.id);
     if (!opened.hasValue()) return Result<WorkspaceReadArtifact>::failure(opened.error());
-    auto record = std::move(opened.value());
+    return decode(key, std::move(opened.value()));
+}
+
+namespace {
+Result<WorkspaceReadArtifact> decode(const WorkspaceReadArtifactKey& key, QJsonObject record)
+{
     const auto length = record.take("byte_length").toInt(-1);
     const auto payload = record.take("utf8_base64");
     if (record != identity(key) || length < 0 || length > maxWorkspaceReadArtifactBytes || !payload.isString())
@@ -204,6 +212,26 @@ Result<WorkspaceReadArtifact> open(const QDir& journal, const WorkspaceReadArtif
     if (!decoded || decoded.decoded.size() != length || decoded.decoded.toBase64() != encoded || !validReadSnapshot(decoded.decoded, key.fileSha256))
         return unavailable<WorkspaceReadArtifact>(readStorage, ErrorCode::AbiProtocol);
     return Result<WorkspaceReadArtifact>::success({std::move(decoded.decoded)});
+}
+} // namespace
+
+bool matchesReceipt(const ArtifactStorage& storage, const QString& stem, const QJsonObject& record,
+                    const QJsonObject& receipt)
+{
+    const auto run = receipt.value("run").toString();
+    const auto action = receipt.value("action").toString();
+    const auto projection = receipt.value("resultSha256").toString().toLatin1();
+    if (receipt.value("status") != "completed") return false;
+    if (&storage == &readStorage) {
+        const WorkspaceReadArtifactKey key{stem.toLatin1(), receipt.value("artifactWorkspace").toString(), run, action,
+            receipt.value("selectionSha256").toString().toLatin1(), projection, receipt.value("fileSha256").toString().toLatin1()};
+        return receipt.value("artifactId") == stem && validWorkspaceReadArtifactKey(key) && decode(key, record).hasValue();
+    }
+    const WorkspaceSearchArtifactKey key{stem.toLatin1(), run, action, receipt.value("scopeSha256").toString().toLatin1(), projection};
+    const auto name = receipt.value("name").toString();
+    const auto kind = name == workspaceSearchToolName ? "literal" : name == workspaceGlobToolName ? "glob" : "regex";
+    return &storage == &searchStorage && validWorkspaceSearchArtifactKey(key) &&
+           record.value("body").toObject().value("kind") == kind && decode(key, record).hasValue();
 }
 
 void discard(const QDir& journal, const WorkspaceReadArtifactKey& key)

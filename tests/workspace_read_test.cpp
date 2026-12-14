@@ -1,4 +1,5 @@
 #include "action_journal.hpp"
+#include "local_data_uninstall.hpp"
 #include "service.hpp"
 
 #include <loom_ai/workspace_read_artifact.hpp>
@@ -592,6 +593,12 @@ void exerciseArtifacts()
     check(checked(openArtifact(reopened, key)).utf8 == large && coldOwner->opens == coldOpenChecks + 1 && files->reads == readsBeforeReopen,
           "Cold authorized open did not restore exact stored bytes without rereading the source");
     check(checked(settled(reopened.close())).quiescent, "Reopened artifact kernel retained resources");
+    const auto cleanup = [&] { return loom_ai::deleteHarnessLocalData(directory.path(), {QString::fromStdString(config)}); };
+    writeFixture(receiptPath, QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+    check(!cleanup().hasValue() && load(filename) == recordBytes, "Removed a read artifact repudiated by its receipt");
+    writeFixture(receiptPath, receiptBytes);
+    check(cleanup().hasValue() && filesOnDisk().isEmpty() && journal.entryList(QDir::Files).isEmpty(),
+          "Read receipts or artifacts survived removal");
 }
 }
 

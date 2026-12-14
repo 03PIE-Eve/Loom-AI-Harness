@@ -2,6 +2,23 @@
 
 Authorize and dispatch per-run tools and track the outcome of each action.
 
+## Optional local data removal
+
+Version 0.15.0 supports Loom's explicit full uninstall on Windows. Ordinary
+uninstall keeps local data. The factory uses the default application-local
+`loom-ai-harness` directory and the supplied instances' absolute `journalDir`
+and `reminderDir` settings. It checks the writer locks, receipt identities,
+workspace read and search artifacts, and the three scheduler stores before
+requesting deletion. The same scheduler decoder validates stored snapshots
+during startup and removal.
+
+Removal is limited to identified files on fixed local drives. It leaves
+directories, unrelated files, source materials and workspace files in place.
+It never walks a directory tree. A link, ambiguous owner, damaged record or
+busy store stops preflight. A file-system failure during deletion may require
+a retry. Artifacts go first so a retry can still verify their receipts, and
+each scheduler version marker goes before its independently verifiable snapshot.
+
 ## Execution and recovery
 
 Version 0.2.0 packages the receipt service for independent upgrades from 0.1.0. Loom records a fingerprint for each module ID and version, including after uninstall. A changed binary receives a new release version. The Harness keeps its module ID, runtime service keys and journal location across the upgrade.

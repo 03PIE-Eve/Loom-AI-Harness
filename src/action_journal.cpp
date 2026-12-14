@@ -1,4 +1,5 @@
 #include "action_journal.hpp"
+#include <loom_ai/workspace_query_tool.hpp>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QJsonDocument>
@@ -113,6 +114,42 @@ QJsonObject readRecord(const QString& filename)
     if (!document.isObject() || document.toJson(QJsonDocument::Compact) != bytes) return {};
     return document.object();
 }
+}
+
+bool validReceipt(const QString& stem, const QJsonObject& record)
+{
+    const auto run = record.value("run").toString();
+    const auto action = record.value("action").toString();
+    if (run.isEmpty() || action.isEmpty()) return false;
+    const auto name = record.value("name").toString();
+    if (name == "read_material")
+        return stem == key(run, action) && decode(record, run, action).status != Status::Unknown;
+
+    const bool read = name == workspaceReadToolName;
+    const bool pattern = name == workspaceGlobToolName || name == workspaceRegexToolName;
+    if (!read && !pattern && name != workspaceSearchToolName) return false;
+    const auto status = journalStatus(record.value("status").toString());
+    const auto generation = record.value("generation").toString();
+    const QUuid uuid(generation);
+    const auto approved = record.value("harnessApproved");
+    const auto checkedOut = record.value("ownerCheckout");
+    if (stem != (read ? workspaceReadKey(run) : key(run, {})) || status == Status::Unknown ||
+        uuid.isNull() || uuid.toString(QUuid::WithoutBraces) != generation || record.value("wireCallId").toString().trimmed().isEmpty() ||
+        !approved.isBool() || !checkedOut.isBool() || (checkedOut.toBool() && !approved.toBool()) ||
+        ((status == Status::Awaiting || status == Status::Denied) && approved.toBool()) ||
+        (status == Status::Dispatching && (!approved.toBool() || checkedOut.toBool()))) return false;
+    const auto digest = [&](const char* field) { return isDigest(record.value(field).toString().toLatin1()); };
+    if (!digest(read ? "selectionSha256" : "scopeSha256") || (pattern && !digest("querySha256"))) return false;
+    int fields = pattern ? 10 : 9;
+    if (status == Status::Completed) {
+        if (!checkedOut.toBool() || !digest("resultSha256") || (read && !digest("fileSha256"))) return false;
+        fields += read ? 2 : 1;
+        if (read && record.contains("artifactId")) {
+            if (!digest("artifactId") || record.value("artifactWorkspace").toString().trimmed().isEmpty()) return false;
+            fields += 2;
+        }
+    }
+    return record.size() == fields;
 }
 
 ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId)

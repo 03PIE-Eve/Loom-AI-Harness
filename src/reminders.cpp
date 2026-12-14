@@ -20,7 +20,7 @@ constexpr qint64 maxTime = 253402300799999LL; // Last millisecond of UTC year 99
 constexpr qint64 retentionMs = 30LL * 24 * 60 * 60 * 1000;
 constexpr int scopeLimit = 128;
 constexpr int globalLimit = 1024;
-constexpr qint64 maxFile = 32 * 1024 * 1024;
+constexpr qint64 maxFile = Reminders::maxSnapshotBytes;
 constexpr int checkClockMs = 30 * 1000;
 
 struct Record {
@@ -276,6 +276,25 @@ bool prune(Records& rows, qint64 now)
 }
 }
 
+QByteArray Reminders::storeVersion(StoreKind kind)
+{
+    switch (kind) {
+    case StoreKind::Reminders: return QByteArrayLiteral("1\n");
+    case StoreKind::WorkflowSchedules: return QByteArrayLiteral("workflow-schedules/1\n");
+    case StoreKind::RecurringWorkflowSchedules: return QByteArrayLiteral("workflow-recurring-schedules/1\n");
+    }
+    return {};
+}
+
+bool Reminders::validSnapshot(const QByteArray& bytes)
+{
+    if (bytes.isEmpty() || bytes.size() > maxSnapshotBytes ||
+        QJsonDocument::fromJson(bytes).toJson(QJsonDocument::Compact) != bytes) return false;
+    try { restore(bytes); }
+    catch (const pr::ErrorInfo&) { return false; }
+    return true;
+}
+
 struct Reminders::State {
     State(const QString& directory, std::function<qint64()> clock, StoreKind kind)
         : path(QDir(directory).filePath("schedules.json")), lock(QDir(directory).filePath("writer.lock")), clock(std::move(clock)), kind(kind)
@@ -290,21 +309,14 @@ struct Reminders::State {
             lock.setStaleLockTime(0);
             if (!lock.tryLock(0)) fail(pr::ErrorCode::ConfigConflict, "Cannot acquire reminder writer lock");
             const auto marker = QDir(directory).filePath("store.version");
-            const auto reminderVersion = QByteArrayLiteral("1\n");
-            const auto workflowVersion = QByteArrayLiteral("workflow-schedules/1\n");
-            const auto recurringVersion = QByteArrayLiteral("workflow-recurring-schedules/1\n");
-            QByteArray version;
-            switch (kind) {
-            case StoreKind::Reminders: version = reminderVersion; break;
-            case StoreKind::WorkflowSchedules: version = workflowVersion; break;
-            case StoreKind::RecurringWorkflowSchedules: version = recurringVersion; break;
-            }
+            const auto version = storeVersion(kind);
             const bool established = QFileInfo::exists(marker);
             if (established) {
                 const auto actual = read(marker);
                 if (actual != version) {
                     // A different scheduler owns this directory and may still mount it.
-                    if (actual == reminderVersion || actual == workflowVersion || actual == recurringVersion) lock.unlock();
+                    if (actual == storeVersion(StoreKind::Reminders) || actual == storeVersion(StoreKind::WorkflowSchedules) ||
+                        actual == storeVersion(StoreKind::RecurringWorkflowSchedules)) lock.unlock();
                     corrupt();
                 }
             }
