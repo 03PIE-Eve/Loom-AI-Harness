@@ -2,6 +2,7 @@
 #include "service.hpp"
 #include <loom_ai/workspace_query_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
+#include <loom_ai/workspace_search_retention.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -66,7 +67,7 @@ QJsonObject readReceipt(const QDir& journal, const QString& run)
     return QJsonDocument::fromJson(bytes).object();
 }
 
-class Authorization final : public WorkspaceSearchAuthorizationPort {
+class Authorization final : public WorkspaceSearchAuthorizationPort, public WorkspaceSearchRetentionPort {
 public:
     explicit Authorization(QDir dir) : journal(std::move(dir)),
         scope{"workspace", {journal.filePath("private-root"), "stable-identity"}, "selected"} {}
@@ -105,8 +106,20 @@ public:
         check(!matches.matches.isEmpty() && matches.matches.size() <= maxWorkspaceToolMatches && matches.truncated &&
               body.size() <= maxWorkspaceToolResultBytes, "Search body escaped the delivery budget");
         readyBody = body;
+        accepted = artifactKey(receipt.action.runId, receipt.action.actionId, scope, body);
         ++completed;
         return Result<void>::success();
+    }
+
+    bool allowExtendedMatches(const WorkspaceSearchArtifactKey& key) const override
+    {
+        retentionChecks.append(key.runId);
+        if (throwOnRetention) throw std::runtime_error("retention unavailable");
+        const auto path = action_journal::path(QDir(journal.filePath("workspace-search-artifacts")),
+                                               QString::fromLatin1(key.id));
+        return retain && accepted && !QFile::exists(path) && key.id == accepted->id && key.runId == accepted->runId &&
+               key.actionId == accepted->actionId && key.scopeSha256 == accepted->scopeSha256 &&
+               key.projectionSha256 == accepted->projectionSha256;
     }
 
     void discard(const WorkspaceSearchAction&, const QString&) override { ++discarded; }
@@ -114,6 +127,9 @@ public:
     QDir journal;
     WorkspaceSearchScope scope;
     QString approvedRun;
+    mutable QStringList retentionChecks;
+    std::optional<WorkspaceSearchArtifactKey> accepted;
+    bool retain = true, throwOnRetention = false;
     QByteArray readyBody;
     bool changedRoot = false, rejectResult = false;
     int checkouts = 0, completed = 0, discarded = 0;
@@ -273,6 +289,12 @@ void exercise()
     auto filesBinding = checked(kernel.mount(filesRuntime));
     check(!search().hasValue(), "Files alone exposed model search");
     auto source = std::make_shared<Authorization>(QDir(journal.path()));
+    Runtime retentionRuntime([source](Context ctx) {
+        auto output = ctx.provide<WorkspaceSearchRetentionPort>({workspaceSearchRetentionKey}, source);
+        return output.hasValue() ? completedTask() : failedTask(output.error());
+    }, {}, {ServiceOutput::of<WorkspaceSearchRetentionPort>({workspaceSearchRetentionKey})});
+    checked(kernel.registerRuntime("search.retention", retentionRuntime));
+    auto retentionBinding = checked(kernel.mount(retentionRuntime));
     Runtime sourceRuntime([source](Context ctx) {
         auto output = ctx.provide<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey}, source);
         return output.hasValue() ? completedTask() : failedTask(output.error());
@@ -415,6 +437,44 @@ void exercise()
     check(!result(submit())->hasValue() && files->calls == 5, "Completed Run dispatched a new search after restart");
     check(artifactDocument(literalArtifact) == literal && files->calls == 5,
           "Completed artifact did not reopen after Harness restart without a new search");
+
+    check(source->retentionChecks == QStringList{"granted", "match-limit"},
+          "Retention was checked before a completed authorized receipt");
+    const auto projectionOnly = [&](const QString& run, bool replaceOwner = false) {
+        action.runId = run;
+        source->approvedRun = run;
+        files->hold = replaceOwner;
+        auto task = submit();
+        check(answer(true), "Optional retention changed search approval");
+        if (replaceOwner) {
+            check(!task.isReady() && files->held, "Files did not hold the in-flight search");
+            check(checked(*result(retentionBinding.stop())).quiescent, "Retention provider did not retire");
+            retentionBinding = checked(kernel.mount(retentionRuntime));
+            check(result(retentionBinding.whenActiveAfter())->hasValue(), "Retention provider was not replaced");
+            check(!files->heldStop.isCancellationRequested(), "Retention withdrawal cancelled the approved search");
+            files->held->resolve();
+            files->hold = false;
+        }
+        check(result(task)->hasValue() && reply->text.toUtf8() == source->readyBody &&
+              QJsonDocument::fromJson(reply->text.toUtf8()).object().value("matches").toArray().size() ==
+                  maxWorkspaceToolMatches && readReceipt(source->journal, run).value("status") == "completed",
+              "Retention failure changed the permitted projection");
+        check(!openArtifact(artifactKey(run, action.actionId, source->scope, source->readyBody)).hasValue() &&
+              artifactDirectory.entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot) == persisted,
+              "Unapproved extra matches or temporary files persisted on disk");
+    };
+    source->retain = false;
+    projectionOnly("skill");
+    projectionOnly("goal");
+    source->retain = true;
+    source->throwOnRetention = true;
+    projectionOnly("retention-error");
+    source->throwOnRetention = false;
+    projectionOnly("retention-replaced", true);
+    check(checked(*result(retentionBinding.stop())).quiescent, "Optional retention provider did not stop");
+    projectionOnly("no-retention-service");
+    check(source->retentionChecks == QStringList{"granted", "match-limit", "skill", "goal", "retention-error"} &&
+          description().generation == action.generation, "A missing or replacement owner inherited a pending search");
 
     const auto query = [&] { return kernel.services().find<WorkspaceQueryToolPort>({workspaceQueryToolKey}); };
     check(!query().hasValue(), "Literal providers exposed typed patterns");
