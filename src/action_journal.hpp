@@ -11,6 +11,7 @@ QString key(const QString& runId, const QString& actionId);
 QString workspaceReadKey(const QString& runId);
 QString path(const QDir& directory, const QString& key);
 bool vacant(const QDir& directory, const QString& key);
+bool validReceipt(const QString& key, const QJsonObject& record);
 loom_ai::ports::ActionReceipt lookup(const QDir& directory, const QString& runId, const QString& actionId);
 bool matchesReadArtifact(const QDir& directory, const loom_ai::ports::WorkspaceReadArtifactKey&);
 

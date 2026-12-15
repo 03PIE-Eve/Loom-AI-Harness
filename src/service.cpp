@@ -6,6 +6,7 @@
 #include "workspace_search_artifact.hpp"
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
+#include <loom_ai/workspace_search_retention.hpp>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDateTime>
@@ -78,6 +79,11 @@ struct ReadArtifactBinding {
     CancellationToken cancellation;
 };
 
+struct SearchRetentionBinding {
+    ServiceRef<WorkspaceSearchRetentionPort> source;
+    CancellationToken cancellation;
+};
+
 struct WorkspaceExecution {
     std::variant<LiteralRoute, PatternRoute, ReadRoute> route;
     QString ticket;
@@ -86,6 +92,7 @@ struct WorkspaceExecution {
     std::optional<WorkspaceReadSelection> selection;
     QByteArray artifactBody;
     std::optional<ReadArtifactBinding> readArtifactOwner;
+    std::shared_ptr<const SearchRetentionBinding> retention;
 };
 
 template<typename Authorization, typename Files>
@@ -194,6 +201,13 @@ public:
         searchBinding_.reset();
         cancelWorkspace<LiteralRoute>();
     }
+
+    void attachRetention(ServiceRef<WorkspaceSearchRetentionPort> source, CancellationToken binding)
+    {
+        retention_ = std::make_shared<SearchRetentionBinding>(SearchRetentionBinding{std::move(source), std::move(binding)});
+    }
+
+    void detachRetention() { retention_.reset(); }
 
     void attachQuery(ServiceRef<WorkspaceQueryAuthorizationPort> source, ServiceRef<WorkspaceQueryPort> files,
                      CancellationToken binding)
@@ -436,7 +450,9 @@ private:
         p->binding = binding->cancellation;
         p->notify = std::move(update);
         p->output = std::move(output);
-        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}, {}, {}, {}, {}, {}, {}});
+        p->workspace.emplace(WorkspaceExecution{Route{std::move(action), binding->source, binding->files}});
+        if constexpr (std::is_same_v<Route, LiteralRoute>)
+            p->workspace->retention = retention_;
         if constexpr (std::is_same_v<Route, ReadRoute>)
             if (bindingAvailable(readArtifactBinding_)) p->workspace->readArtifactOwner = readArtifactBinding_;
         auto& route = std::get<Route>(p->workspace->route);
@@ -662,6 +678,24 @@ private:
         return {};
     }
 
+    bool allowSearchArtifact(const Pending& pending, const WorkspaceSearchArtifactKey& key) const
+    {
+        const auto& workspace = *pending.workspace;
+        if (std::holds_alternative<PatternRoute>(workspace.route)) return true;
+        // A replacement owner cannot grant retention for an earlier action.
+        // Losing this optional capability does not revoke the bounded reply.
+        const auto& owner = workspace.retention;
+        const auto current = [&] {
+            return owner && owner == retention_ && !owner->cancellation.isCancellationRequested() && !cancelled(pending);
+        };
+        if (!current() || !validWorkspaceSearchArtifactKey(key)) return false;
+        bool allowed = false;
+        const auto access = owner->source.withService([&](WorkspaceSearchRetentionPort& service) {
+            allowed = service.allowExtendedMatches(key);
+        });
+        return access.hasValue() && allowed && current();
+    }
+
     void finish(const QString& key, const std::shared_ptr<Pending>& p, const QString& status,
                 std::optional<ErrorInfo> error = {})
     {
@@ -703,7 +737,8 @@ private:
                     WorkspaceSearchArtifactKey artifact{{}, p->action.runId, p->action.actionId, workspace.approvalSha256,
                                                         resultSha256};
                     artifact.id = workspaceSearchArtifactId(workspace.ticket, artifact);
-                    workspace_search_artifact::save(dir_, artifact, workspace.artifactBody);
+                    if (allowSearchArtifact(*p, artifact))
+                        workspace_search_artifact::save(dir_, artifact, workspace.artifactBody);
                 }
             }
             p->notify({p->action.actionId + '/' + publishedStatus, "tool_" + publishedStatus,
@@ -752,7 +787,8 @@ private:
                         } else {
                             auto projected = workspace_search::project(*route.result, workspace.directory, route.action.query);
                             if constexpr (std::is_same_v<Route, LiteralRoute>) {
-                                workspace.artifactBody = workspace_search_artifact::body(*route.result, projected);
+                                if (workspace.retention)
+                                    workspace.artifactBody = workspace_search_artifact::body(*route.result, projected);
                                 *route.result = std::move(projected);
                                 return QString::fromUtf8(workspaceSearchToolBody(*route.result));
                             } else {
@@ -783,6 +819,7 @@ private:
     std::optional<ServiceRef<MaterialToolPort>> tool_;
     std::optional<ServiceRef<MaterialSourcePort>> source_;
     std::optional<LiteralBinding> searchBinding_;
+    std::shared_ptr<const SearchRetentionBinding> retention_;
     std::optional<PatternBinding> queryBinding_;
     std::optional<ReadBinding> readBinding_;
     std::optional<ReadArtifactBinding> readArtifactBinding_;
@@ -981,6 +1018,19 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
        {ServiceOutput::of<WorkspaceSearchToolPort>({workspaceSearchToolKey})});
     auto searchAttached = root.inject(search);
     if (!searchAttached.hasValue()) return failedTask(searchAttached.error());
+    Runtime retention([service](Context ctx) {
+        auto source = ctx.consume<WorkspaceSearchRetentionPort>({workspaceSearchRetentionKey});
+        if (!source.hasValue()) return failedTask(source.error());
+        auto binding = ctx.effect([service, source = source.value()](EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([service] { service->detachRetention(); return completedTask(); });
+            if (!cleanup.hasValue()) return failedTask(cleanup.error());
+            service->attachRetention(source, setup.cancellation());
+            return completedTask();
+        }, "literal search retention binding");
+        return binding.hasValue() ? binding.value().ready() : failedTask(binding.error());
+    }, {ServiceRequirement::of<WorkspaceSearchRetentionPort>({workspaceSearchRetentionKey})});
+    auto retentionAttached = root.inject(retention);
+    if (!retentionAttached.hasValue()) return failedTask(retentionAttached.error());
     Runtime query([service](Context ctx) {
         auto files = ctx.consume<WorkspaceQueryPort>({workspaceQueryKey});
         if (!files.hasValue()) return failedTask(files.error());

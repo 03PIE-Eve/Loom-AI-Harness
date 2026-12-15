@@ -17,3 +17,7 @@ add_test(NAME harness.calendar COMMAND harness_calendar_test)
 add_executable(harness_workspace_read_test workspace_read_test.cpp)
 target_link_libraries(harness_workspace_read_test PRIVATE loom_ai_harness_service PluginRuntime::Qt)
 add_test(NAME harness.workspace_read COMMAND harness_workspace_read_test)
+
+add_executable(harness_local_data_test local_data_test.cpp)
+target_link_libraries(harness_local_data_test PRIVATE loom_ai_harness_service PluginRuntime::Qt)
+add_test(NAME harness.local_data COMMAND harness_local_data_test)
