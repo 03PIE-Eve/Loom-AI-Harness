@@ -985,19 +985,24 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
     }, {}, {ServiceOutput::of<ScheduledWorkflowCalendarPort>({scheduledWorkflowCalendarKey})});
     auto recurring = root.inject(recurringWorkflowSchedules, root.config());
     if (!recurring.hasValue()) return failedTask(recurring.error());
-    Runtime connection([service](Context ctx) {
-        auto tool = ctx.consume<MaterialToolPort>({materialsKey});
-        if (!tool.hasValue()) return failedTask(tool.error());
+    // 工具退出时需要用仍存活的所有者上下文撤回未核销的票据。
+    Runtime owner([service](Context ctx) {
         auto source = ctx.consume<MaterialSourcePort>({materialSourceKey});
         if (!source.hasValue()) return failedTask(source.error());
-        auto attached = ctx.effect([service, ref = tool.value(), sourceRef = source.value()](EffectSetupContext setup) {
-            service->attach(ref, sourceRef, setup.cancellation());
-            auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
-            return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
-        }, "material binding");
-        return attached.hasValue() ? attached.value().ready() : failedTask(attached.error());
-    }, {ServiceRequirement::of<MaterialToolPort>({materialsKey}), ServiceRequirement::of<MaterialSourcePort>({materialSourceKey})});
-    auto attached = root.inject(connection);
+        Runtime connection([service, sourceRef = source.value()](Context child) {
+            auto tool = child.consume<MaterialToolPort>({materialsKey});
+            if (!tool.hasValue()) return failedTask(tool.error());
+            auto binding = child.effect([service, ref = tool.value(), sourceRef](EffectSetupContext setup) {
+                service->attach(ref, sourceRef, setup.cancellation());
+                auto cleanup = setup.addCleanup([service] { service->detach(); return completedTask(); });
+                return cleanup.hasValue() ? completedTask() : failedTask(cleanup.error());
+            }, "material binding");
+            return binding.hasValue() ? binding.value().ready() : failedTask(binding.error());
+        }, {ServiceRequirement::of<MaterialToolPort>({materialsKey})});
+        const auto child = ctx.inject(connection);
+        return child.hasValue() ? completedTask() : failedTask(child.error());
+    }, {ServiceRequirement::of<MaterialSourcePort>({materialSourceKey})});
+    auto attached = root.inject(owner);
     if (!attached.hasValue()) return failedTask(attached.error());
     Runtime search([service](Context ctx) {
         auto files = ctx.consume<WorkspaceSearchPort>({workspaceSearchKey});

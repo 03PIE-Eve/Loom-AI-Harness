@@ -67,7 +67,7 @@ Harness publishes `loom.ai.harness.reminder-calendar`. Create daily reminders wi
 
 ## Distribution
 
-This revision targets Loom 1.1.0 (Workbench contract 7). [CMake](CMakeLists.txt) requires PluginRuntime 0.4.0 exactly and LoomAiContracts 2.9.0 or a compatible newer 2.x package. Use 2.10.0 for the eight-plugin release. Loom 2.0 requires a new contract 8 build and separate validation. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

@@ -272,6 +272,16 @@ int main(int argc, char** argv)
         action.actionId = "old-generation";
         check(!result(submit())->hasValue() && reader->reads == 2, "Old generation dispatched into new tool");
         action.generation = tools().front().generation;
+        action.actionId = "tool-retire";
+        auto abandoned = submit();
+        check(source->pending.contains(action.actionId), "No pending owner ticket");
+        auto retiring = materialProvider.stop();
+        check(!result(abandoned)->hasValue() && checked(*result(retiring)).quiescent &&
+              !source->pending.contains(action.actionId) && !answer("r", true) && reader->reads == 2,
+              "Tool retirement did not revoke the owner ticket");
+        materialProvider = checked(kernel.mount(provider));
+        waitFor([&] { return !tools().isEmpty(); });
+        action.generation = tools().front().generation;
         action.actionId = "harness-retire";
         auto waiting = submit();
         auto stopped = harness.stop();
