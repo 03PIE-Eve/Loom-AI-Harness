@@ -2,6 +2,10 @@
 
 Harness authorizes and dispatches tools for a Run and records the outcome of each action. [Session](https://github.com/03PIE-Eve/Loom-AI-Session) owns the conversation, materials and scoped authorization ports. [Agent](https://github.com/03PIE-Eve/Loom-AI-Agent) selects actions. Files and Materials implement the read operations. Direct questions can still run without Harness.
 
+## Platform actions
+
+A revocable child exposes `loom.ai.run-tools` while the [capability bridge](https://github.com/03PIE-Eve/Loom-AI-Capability-Bridge) is available. Each run freezes its own tool descriptions. The action journal records approval state, a durable dispatch boundary, an operation ID when available and the final effect. A completed action may still have its result withheld. A missing final receipt after dispatch requires reconciliation and never triggers an automatic retry. The journal stores digests in place of parameters, paths, grants and result bodies.
+
 ## Optional local data removal
 
 Version 0.15.0 supports Loom's explicit full uninstall on Windows. Ordinary
@@ -67,7 +71,7 @@ Harness publishes `loom.ai.harness.reminder-calendar`. Create daily reminders wi
 
 ## Distribution
 
-Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.1.0 exactly. Restart the workbench to activate an update. Its Qt plugin ID is `loom.ai.harness`. Select the matching x64 MSVC toolchain and set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installation prefixes.
 
 ```powershell
 cmake --preset msvc-release

@@ -72,7 +72,7 @@ public:
             QHash<QString, QJsonObject> receipts;
             collect(journal, action_journal::maxReceiptBytes, receipts_, [&](const QString& stem, const QJsonObject& doc) {
                 if (!action_journal::validReceipt(stem, doc)) return false;
-                if (doc.value("status") == "completed" && doc.value("name") != "read_material")
+                if (doc.value("status") == "completed" && doc.value("name") != "read_material" && !doc.contains("route"))
                     receipts.insert(stem, doc);
                 return true;
             });
