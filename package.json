@@ -1,5 +1,7 @@
 {
   "formatVersion": 2,
+  "lifecycle": "restartOnly",
+  "stateTransfer": false,
   "kind": "service",
   "name": "Loom AI Harness",
   "publisher": "Loom AI",
