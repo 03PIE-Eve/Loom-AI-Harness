@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "action_journal.hpp"
+#include "platform_runs.hpp"
 #include "recurring_workflows.hpp"
 #include "reminders.hpp"
 #include "workspace_search.hpp"
@@ -141,6 +142,8 @@ public:
         QObject::connect(&timer_, &QTimer::timeout, &timer_, [this] { poll(); });
     }
 
+    /** @brief 子实例通过本所有者访问同一写锁保护的日志。 */
+    const QDir& journal() const { return dir_; }
     void publish(CancellationToken lifetime) { lifetime_ = std::move(lifetime); }
     ActionReceipt lookup(const QString& runId, const QString& actionId) const override
     {
@@ -939,6 +942,11 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
             ServiceOutput::of<WorkspaceReadArtifactPort>({workspaceReadArtifactKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
+    auto platform = root.inject(Runtime([service](Context ctx) {
+        return activatePlatformRuns(std::move(ctx), service->journal());
+    }, {ServiceRequirement::of<PlatformToolsPort>({platformToolsKey})},
+       {ServiceOutput::of<RunToolsPort>({runToolsKey})}));
+    if (!platform.hasValue()) return failedTask(platform.error());
     Runtime reminders([](Context ctx) {
         const auto config = QJsonDocument::fromJson(QByteArray::fromStdString(ctx.config())).object();
         const auto directory = config.contains("reminderDir") ? config.value("reminderDir").toString() :

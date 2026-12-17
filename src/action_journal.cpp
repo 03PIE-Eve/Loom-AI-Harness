@@ -4,8 +4,11 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QUuid>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <algorithm>
 #include <filesystem>
+#include <iterator>
 
 namespace action_journal {
 using namespace loom_ai::ports;
@@ -114,6 +117,94 @@ QJsonObject readRecord(const QString& filename)
     if (!document.isObject() || document.toJson(QJsonDocument::Compact) != bytes) return {};
     return document.object();
 }
+
+/** @brief 由同一份表生成持久化状态、外部效果与脱敏错误码。待核实和拒绝披露不会混淆。 */
+struct PlatformStatus {
+    PlatformState state;
+    const char* status;
+    const char* effect;
+    const char* errorCode;
+};
+
+constexpr PlatformStatus platformStatuses[] = {
+    {PlatformState::Awaiting, "awaiting", "not_dispatched", ""},
+    {PlatformState::Dispatching, "dispatching", "unknown", ""},
+    {PlatformState::Denied, "denied", "not_dispatched", "approval_denied"},
+    {PlatformState::Cancelled, "cancelled", "cancelled", "cancelled"},
+    {PlatformState::Completed, "completed", "completed", ""},
+    {PlatformState::Withheld, "withheld", "completed", "disclosure_withheld"},
+    {PlatformState::Failed, "failed", "not_dispatched", "unavailable"},
+    {PlatformState::Reconcile, "reconcile", "unknown", "unconfirmed"}
+};
+
+/** @brief 记录只包含可公开的身份、摘要和效果。整数按十进制串无损保存。 */
+QJsonObject encodePlatform(const PlatformReceipt& item)
+{
+    const auto entry = std::find_if(std::begin(platformStatuses), std::end(platformStatuses),
+                                    [&](const auto& value) { return item.state == value.state; });
+    if (entry == std::end(platformStatuses)) return {};
+    return {{"route", "platform"}, {"run", item.runId}, {"action", item.actionId}, {"wireCallId", item.wireCallId},
+            {"name", item.name}, {"generation", item.generation}, {"capability", item.capability},
+            {"version", item.version}, {"revision", QString::number(item.revision)},
+            {"operation", QString::number(item.operation)}, {"status", entry->status},
+            {"effect", entry->effect}, {"errorCode", entry->errorCode},
+            {"inputSha256", QString::fromLatin1(item.inputSha256)}, {"resultSha256", QString::fromLatin1(item.resultSha256)}};
+}
+
+/** @brief 读取、续写及完全卸载共享这一份格式判定，拒绝非规范数字和未经识别的状态。 */
+PlatformReceipt decodePlatform(const QString& stem, const QJsonObject& object)
+{
+    PlatformReceipt item;
+    const auto value = [&](const char* field) { return object.value(field).toString(); };
+    item.runId = value("run");
+    item.actionId = value("action");
+    item.wireCallId = value("wireCallId");
+    item.name = value("name");
+    item.generation = value("generation");
+    item.capability = value("capability");
+    item.version = value("version");
+    item.revision = value("revision").toULongLong();
+    item.operation = value("operation").toULongLong();
+    item.inputSha256 = value("inputSha256").toLatin1();
+    item.resultSha256 = value("resultSha256").toLatin1();
+    static const QRegularExpression id(R"(\A[A-Za-z0-9_.-]{1,64}\z)");
+    static const QRegularExpression version(R"(\A[1-9][0-9]*\.[0-9]+\.[0-9]+\z)");
+    if (item.runId.trimmed().isEmpty() || item.wireCallId.trimmed().isEmpty() || item.actionId != platformAction ||
+        stem != key(item.runId, item.actionId) || !item.revision || item.name != "loom_" + QString::number(item.revision) ||
+        !isGeneration(item.generation) || item.generation.mid(37) != QString::number(item.revision) ||
+        !id.match(item.capability).hasMatch() || !version.match(item.version).hasMatch() || !isDigest(item.inputSha256)) return {};
+    const auto state = value("status");
+    for (const auto& entry : platformStatuses)
+        if (state == entry.status) item.state = entry.state;
+    if (item.state == PlatformState::Absent) return {};
+    if (item.state == PlatformState::Completed ? !isDigest(item.resultSha256) : !item.resultSha256.isEmpty()) return {};
+    if ((item.state == PlatformState::Completed || item.state == PlatformState::Withheld) && !item.operation) return {};
+    if ((item.state == PlatformState::Awaiting || item.state == PlatformState::Denied) && item.operation) return {};
+    if (encodePlatform(item) != object) return {};
+    return item;
+}
+}
+
+PlatformReceipt platformReceipt(const QDir& directory, const QString& runId)
+{
+    const auto stem = key(runId, platformAction);
+    return decodePlatform(stem, readRecord(path(directory, stem)));
+}
+
+bool commitPlatform(const QDir& directory, const PlatformReceipt& next, const PlatformReceipt* previous)
+{
+    const auto stem = key(next.runId, next.actionId);
+    const auto filename = path(directory, stem);
+    const auto record = encodePlatform(next);
+    if (decodePlatform(stem, record).state == PlatformState::Absent) return false;
+    if (previous) {
+        if (previous->state != PlatformState::Awaiting && previous->state != PlatformState::Dispatching) return false;
+        if (readRecord(filename) != encodePlatform(*previous)) return false;
+    } else if (next.state != PlatformState::Awaiting || !vacant(directory, stem)) return false;
+    const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
+    QSaveFile file(filename);
+    return bytes.size() <= maxReceiptBytes && file.open(QIODevice::WriteOnly) &&
+           file.write(bytes) == bytes.size() && file.commit();
 }
 
 bool validReceipt(const QString& stem, const QJsonObject& record)
@@ -122,6 +213,8 @@ bool validReceipt(const QString& stem, const QJsonObject& record)
     const auto action = record.value("action").toString();
     if (run.isEmpty() || action.isEmpty()) return false;
     const auto name = record.value("name").toString();
+    if (record.value("route") == "platform")
+        return decodePlatform(stem, record).state != PlatformState::Absent;
     if (name == "read_material")
         return stem == key(run, action) && decode(record, run, action).status != Status::Unknown;
 
