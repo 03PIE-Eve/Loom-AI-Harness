@@ -6,4 +6,5 @@
 #include <QDir>
 
 /** @brief 子实例在父服务持有日志写锁期间发布本代运行工具。 */
-plugin_runtime::Task<void> activatePlatformRuns(plugin_runtime::Context, const QDir& directory);
+plugin_runtime::Task<void> activatePlatformRuns(plugin_runtime::Context, const QDir& directory,
+    plugin_runtime::ServiceRef<loom_ai::ports::PlatformToolsPort> bridge);

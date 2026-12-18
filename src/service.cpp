@@ -1,3 +1,6 @@
+/** @file service.cpp
+ * @brief 管理 Harness 的动作日志、审批和各自独立退役的工具子实例。
+ */
 #include "service.hpp"
 #include "action_journal.hpp"
 #include "platform_runs.hpp"
@@ -5,6 +8,7 @@
 #include "reminders.hpp"
 #include "workspace_search.hpp"
 #include "workspace_search_artifact.hpp"
+#include <plugin_runtime/composition.hpp>
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/workspace_search_retention.hpp>
@@ -908,6 +912,7 @@ private:
 };
 } // namespace
 
+/** @brief 根实例持有日志写锁，可选桥的撤回只停用依赖它的运行工具。 */
 plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
 {
     using namespace plugin_runtime;
@@ -942,10 +947,10 @@ plugin_runtime::Task<void> activateHarness(plugin_runtime::Context root)
             ServiceOutput::of<WorkspaceReadArtifactPort>({workspaceReadArtifactKey})});
     auto published = root.inject(publisher);
     if (!published.hasValue()) return failedTask(published.error());
-    auto platform = root.inject(Runtime([service](Context ctx) {
-        return activatePlatformRuns(std::move(ctx), service->journal());
-    }, {ServiceRequirement::of<PlatformToolsPort>({platformToolsKey})},
-       {ServiceOutput::of<RunToolsPort>({runToolsKey})}));
+    auto platform = root.inject(definePlugin({ServiceOutput::of<RunToolsPort>({runToolsKey})},
+        [service](Context ctx, ServiceRef<PlatformToolsPort> bridge) {
+            return activatePlatformRuns(std::move(ctx), service->journal(), std::move(bridge));
+        }, ServiceInput<PlatformToolsPort>{{platformToolsKey}}));
     if (!platform.hasValue()) return failedTask(platform.error());
     Runtime reminders([](Context ctx) {
         const auto config = QJsonDocument::fromJson(QByteArray::fromStdString(ctx.config())).object();
