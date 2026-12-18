@@ -269,11 +269,11 @@ private:
 };
 } // namespace
 
-plugin_runtime::Task<void> activatePlatformRuns(plugin_runtime::Context context, const QDir& directory)
+/** @brief 使用装配时固定的本代能力桥引用，避免在调用期间重新解析提供者。 */
+plugin_runtime::Task<void> activatePlatformRuns(plugin_runtime::Context context, const QDir& directory,
+                                                plugin_runtime::ServiceRef<PlatformToolsPort> bridge)
 {
-    auto bridge = context.consume<PlatformToolsPort>({platformToolsKey});
-    if (!bridge.hasValue()) return pr::failedTask(bridge.error());
-    auto service = std::make_shared<Runs>(context, directory, bridge.value());
+    auto service = std::make_shared<Runs>(context, directory, std::move(bridge));
     auto provided = context.provide<RunToolsPort>({runToolsKey}, std::move(service));
     return provided.hasValue() ? pr::completedTask() : pr::failedTask(provided.error());
 }

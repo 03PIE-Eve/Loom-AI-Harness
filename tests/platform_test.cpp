@@ -86,6 +86,7 @@ struct FakeBridge final : PlatformToolsPort {
 struct Fixture {
     std::shared_ptr<FakeBridge> bridge = std::make_shared<FakeBridge>();
     pr::Kernel kernel{std::make_shared<pr::qt::QtScheduler>()};
+    std::optional<pr::Instance> provider;
     std::optional<pr::ServiceRef<RunToolsPort>> port;
     QHash<QString, QStringList> updates;
 
@@ -97,7 +98,7 @@ struct Fixture {
         auto lookup = [&] { return kernel.services().find<RunToolsPort>({runToolsKey}); };
         waitFor([&] { return kernel.services().find<HarnessPort>({harnessKey}).hasValue(); });
         CHECK(!lookup().hasValue());
-        kernel.mount(kernel.registerPlugin("bridge", [this](pr::Context ctx) {
+        provider = kernel.mount(kernel.registerPlugin("bridge", [this](pr::Context ctx) {
             ctx.provide<PlatformToolsPort>({platformToolsKey}, bridge).value();
             return pr::completedTask();
         }, {}, {pr::ServiceOutput::of<PlatformToolsPort>({platformToolsKey})}).value()).value();
@@ -187,6 +188,22 @@ void concurrent()
     const auto stale = f.admit("c");
     f.bridge->item.tool.generation = "6b673ac2-b5ee-48ca-8998-09c3bdb8554f/42";
     reject(stale);
+
+    // 桥退役只撤回运行工具，独立 Harness 和日志继续有效；重挂不能让旧工具引用复活。
+    auto harness = f.kernel.services().find<HarnessPort>({harnessKey}).value();
+    auto stopped = f.provider->stop();
+    waitFor([&] { return stopped.isReady(); });
+    CHECK(stopped.tryResult()->value().quiescent);
+    auto lookup = [&] { return f.kernel.services().find<RunToolsPort>({runToolsKey}); };
+    CHECK(!lookup().hasValue());
+    CHECK(!f.port->withService([](RunToolsPort&) {}).hasValue());
+    f.kernel.remount(*f.provider).value();
+    waitFor([&] { return lookup().hasValue(); });
+    CHECK(!f.port->withService([](RunToolsPort&) {}).hasValue());
+    CHECK(harness.withService([](HarnessPort&) {}).hasValue());
+    lookup().value().withService([](RunToolsPort& tools) {
+        CHECK(tools.available() && tools.receipt("a", "wire-a").state == PlatformState::Completed);
+    }).value();
     f.close();
     const auto file = journal::path(QDir(dir.path()), journal::key("a", a.actionId));
     QFile record(file);
